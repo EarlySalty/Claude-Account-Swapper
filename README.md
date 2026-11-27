@@ -275,7 +275,7 @@ Ausschalten: `systemctl --user disable --now claude-account-sync.service`. Ohne 
 
 ## Sicherheit
 
-Die Profile liegen standardmaessig unter `~/.claude-account-switcher/accounts/`. Verzeichnisse erhalten Modus `0700`, Credential- und Statusdateien Modus `0600`. Schreibvorgaenge erfolgen ueber eine temporaere Datei mit `fsync` und atomarem Rename; parallele Switcher-Aufrufe werden per Dateilock serialisiert. Wer die Sperre nach 20 Sekunden nicht bekommt (`CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS`), bricht mit „Der Account-Switcher ist gerade belegt“ ab, statt still zu warten; nur die Sicherung eines schon erneuerten Logins wartet, bis die Sperre frei ist.
+Die Profile liegen standardmaessig unter `~/.claude-account-switcher/accounts/`. Verzeichnisse erhalten Modus `0700`, Credential- und Statusdateien Modus `0600`. Schreibvorgaenge erfolgen ueber eine temporaere Datei mit `fsync` und atomarem Rename; parallele Switcher-Aufrufe werden per Dateilock serialisiert. Wer die Sperre nach 20 Sekunden nicht bekommt (`CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS`), bricht mit „Der Account-Switcher ist gerade belegt“ ab, statt still zu warten. Dasselbe gilt für die Sperre einer laufenden Login-Erneuerung: ein Wechsel oder eine zweite Erneuerung desselben Accounts wartet höchstens diese Zeit darauf. Nur die Sicherung eines schon erneuerten Logins wartet, bis die Sperre frei ist.
 
 Ein unbekannter aktiver Login wird niemals still ueberschrieben. Der Switcher verlangt zuerst `claude-account save <name>`. Auch ungueltige Ziel-Credentials und fehlgeschlagene Logins veraendern den vorherigen Login nicht.
 

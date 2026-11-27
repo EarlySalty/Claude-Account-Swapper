@@ -632,8 +632,9 @@ impl App {
     pub fn switch_checked(&self, name: &str, check: bool) -> Result<()> {
         validate_name(name)?;
         self.ensure_no_auth_override()?;
-        let _renewal = self.lock_renewal(name)?;
-        let _lock = self.lock()?;
+        let deadline = Instant::now() + lock_wait();
+        let _renewal = self.lock_renewal_until(name, deadline)?;
+        let _lock = self.poll_lock(deadline, || self.try_lock())?;
 
         let target = self.load_profile(name)?;
         if check && self.subscription_inactive(&target) {
@@ -3882,7 +3883,9 @@ impl App {
     /// bereits; ein zweiter Versuch auf dieselbe Datei wuerde den eigenen Prozess blockieren.
     fn renew_snapshot(&self, profile: &Profile, locking: Locking) -> Result<RenewResult> {
         let _renewal = match locking {
-            Locking::Acquire => Some(self.lock_renewal(&profile.name)?),
+            Locking::Acquire => {
+                Some(self.lock_renewal_until(&profile.name, Instant::now() + lock_wait())?)
+            }
             Locking::AlreadyHeld => None,
         };
         let snapshot = read_valid_credentials(&self.profile_credentials(&profile.name))?;
@@ -4299,9 +4302,16 @@ impl App {
     }
 
     fn lock_within(&self, wait: Duration) -> Result<File> {
-        let deadline = Instant::now() + wait;
+        self.poll_lock(Instant::now() + wait, || self.try_lock())
+    }
+
+    fn poll_lock(
+        &self,
+        deadline: Instant,
+        mut attempt: impl FnMut() -> Result<Option<File>>,
+    ) -> Result<File> {
         loop {
-            if let Some(lock) = self.try_lock()? {
+            if let Some(lock) = attempt()? {
                 return Ok(lock);
             }
             if Instant::now() >= deadline {
@@ -4317,8 +4327,9 @@ impl App {
         Ok(lock)
     }
 
-    fn lock_renewal(&self, name: &str) -> Result<File> {
-        self.lock_named(&format!("renew-{name}"))
+    fn lock_renewal_until(&self, name: &str, deadline: Instant) -> Result<File> {
+        let lock_name = format!("renew-{name}");
+        self.poll_lock(deadline, || self.try_lock_file(&lock_name))
     }
 
     fn lock_named(&self, name: &str) -> Result<File> {

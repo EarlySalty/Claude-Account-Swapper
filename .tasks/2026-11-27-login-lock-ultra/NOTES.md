@@ -5,7 +5,7 @@
 - Mechanism (reproduced live 2026-11-27 23:12): a "Lokal" login from the web UI ran `claude auth login` with inherited stdio inside the headless user unit. The URL went only to the journal and the process held the swapper lock for up to 15 min. The next Device Code login blocked in `self.lock()` and the UI stayed on "Claude-Code-Login wird gestartet ..." with no URL.
 - Why possible: `lock()` waited without a deadline, web tasks queued behind each other, and "Lokal" was offered to remote browsers.
 - Why unnoticed: no task state for "waiting for a running login", and the journal was the only place with the URL.
-- Twins fixed: switch, save and limits now get 409 while a login runs; every `lock()` caller fails after 20 s with `SwitcherBusy` (409 in the web); usage reads give up after 2 s and use the cached value.
+- Twins fixed: switch, save and limits now get 409 while a login runs; every `lock()` caller fails after 20 s with `SwitcherBusy` (409 in the web); usage reads give up after 2 s and use the cached value; the per-account renewal lock is bounded by the same 20 s (switch and renewal), so a switch cannot hang behind a renewal that waits to save its rotated login.
 - Fix: one login at a time with a busy message, cancel or replace; local login only from the host (X-Forwarded-For check) and piped like device login, so its URL shows in the UI; Device Code is the default.
 
 ## Problem 2: "Kein aktives Abo" for a paid account

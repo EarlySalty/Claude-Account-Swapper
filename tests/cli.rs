@@ -3997,6 +3997,50 @@ fn saving_a_fresh_login_drops_the_old_inactive_subscription_verdict() {
 }
 
 #[test]
+fn switch_reports_busy_instead_of_waiting_behind_a_running_renewal() {
+    use fs2::FileExt;
+    let harness = Harness::new();
+    harness.set_active("ziel@example.test", "access-ziel", "refresh-ziel");
+    assert_success(&harness.run(&["save", "ziel"]));
+    harness.set_active("aktiv@example.test", "access-aktiv", "refresh-aktiv");
+    assert_success(&harness.run(&["save", "aktiv"]));
+    let renewal = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(harness.store.join(".renew-ziel.lock"))
+        .expect("renewal lock file");
+    renewal.lock_exclusive().expect("hold renewal lock");
+    let mut child = harness
+        .command()
+        .args(["switch", "ziel"])
+        .env("CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS", "300")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("switch");
+    let started = std::time::Instant::now();
+    while child.try_wait().expect("switch status").is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            child.kill().expect("kill switch");
+            panic!("switch wartet still hinter einer laufenden Erneuerung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().expect("switch output");
+    FileExt::unlock(&renewal).expect("unlock");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("gerade belegt"),
+        "der Wechsel muss die Belegung melden: {stderr}"
+    );
+    let live =
+        String::from_utf8(fs::read(harness.active_credentials()).expect("live")).expect("utf8");
+    assert!(live.contains("access-aktiv"));
+}
+
+#[test]
 fn renewal_waits_for_a_busy_switcher_instead_of_dropping_the_rotated_login() {
     use fs2::FileExt;
     let harness = Harness::new();
