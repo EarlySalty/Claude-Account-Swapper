@@ -909,8 +909,6 @@ fn verdict(config: &Config, levels: &[Level], active_profile: Option<&str>) -> V
         Fit::Reserve => best_other(config, levels, active_profile, Fit::Strict).is_none(),
         Fit::No => false,
     };
-    // With switching disabled, quota on another saved login cannot help the
-    // sessions running on the active login. Do not wait for the entire pool.
     let active_at_limit = !config.auto_switch
         && levels.iter().any(|(name, candidate)| {
             active_profile == Some(name.as_str())
@@ -1191,8 +1189,6 @@ impl App {
             self.check_config_file()?;
             let config = self.load_config();
             if config.limit_compact.enabled {
-                // Hooks only read the shared measurement. Never refresh quota or
-                // call T3 here: many concurrent sessions invoke this path.
                 let active = self.hook_active_profile();
                 let levels = self.cached_levels_for(active.as_deref())?;
                 let verdict = verdict(&config, &levels, active.as_deref());
@@ -1238,8 +1234,6 @@ impl App {
         Ok(still_blocked(&config, &levels, || active))
     }
 
-    // A hook is a new process each time, so the watcher's in-memory identity
-    // memo cannot help. Bind the saved selection to the live credential locally.
     fn hook_active_profile(&self) -> Option<String> {
         let live = fs::read(&self.paths.credentials).ok()?;
         let fingerprint = crate::credential_fingerprint(&live).ok()?;
@@ -1586,7 +1580,6 @@ impl App {
     fn compact_pass(&self, limit: &LimitCompact, state: &LimitState) -> Result<()> {
         let client = self.t3_client(limit);
         let threads = client.claude_threads()?;
-        // Drain paused sessions sequentially to preserve the summary reserve.
         if state.active
             && threads
                 .iter()
@@ -1597,12 +1590,9 @@ impl App {
         let now = Utc::now();
         let mut candidates: Vec<&ThreadSummary> = threads
             .iter()
-            // A thread may have worked again after proactive compaction. During
-            // the pause, inspect its latest turn before treating it as saved.
             .filter(|thread| state.active || !state.compacted.contains_key(&thread.id))
             .filter(|thread| {
                 if state.active {
-                    // Parked threads are compacted as soon as their turn ends.
                     pause_candidate(thread, state, limit, now)
                 } else {
                     warm_candidate(thread, limit, now)
