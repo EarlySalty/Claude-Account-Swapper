@@ -1,6 +1,6 @@
 # Session quota pause
 
-The default pause threshold is 97% of the five-hour session allowance. With automatic switching disabled, the active account triggers the pause even when another saved account has quota. A reset due within an hour does not postpone that active-account pause.
+The default pause threshold is 97% of the five-hour session allowance. The default applies only when `limit_compact.threshold` is missing from `config.json`; an install that ever saved its settings keeps the stored value (95% from older versions) until it is changed there. With automatic switching disabled, the active account triggers the pause even when another saved account has quota. A reset due within an hour does not postpone that active-account pause.
 
 Both `PostToolUse` and `Stop` evaluate the shared local quota cache and can activate the pause before the next watcher tick. The hooks make no network calls and do not start `claude auth status`. They bind the active profile to the live refresh-token fingerprint. A missing identity does not count as a measured 97% reading. Existing manual continuation handling remains in place.
 

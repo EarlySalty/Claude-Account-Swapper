@@ -259,6 +259,7 @@ Für Aufgaben gelten folgende Regeln:
 - Beide Fenster muessen unter der Schwelle liegen.
 - Das Fünf-Stunden-Fenster muss ein anderes sein als beim letzten Lauf. Beim Anlegen merkt sich die Aufgabe das gerade laufende Fenster und startet im nächsten. Läuft gerade keines, startet sie sofort.
 - Zwischen zwei Läufen liegen mindestens 15 Minuten. Wenn das Konto beim Lauf zugeordnet werden konnte, wartet die Aufgabe zusätzlich auf eine spätere gültige Messung desselben Kontos. Jede solche Messung beendet die zusätzliche Sperre, auch bei einem ungenutzten oder später eröffneten Fenster. Nur ein Reset, der zum ursprünglichen Fünf-Stunden-Fenster passen kann, wird dem alten Lauf zugerechnet. Ohne spätere Messung endet die Sperre spätestens nach fünf Stunden. War die Kontozuordnung beim Lauf unbekannt, gilt nur der Abstand von 15 Minuten.
+- Meldet die Auslastungs-API für ein Abo ohne bekanntes Fünf-Stunden-Fenster (etwa Ultra) keines, tritt das Wochenfenster an seine Stelle: eine wiederholte Aufgabe läuft einmal je Wochenfenster, und der Ping sendet nichts. Bei Free, Pro, Max, Team und Enterprise gilt ein fehlendes Fünf-Stunden-Fenster als Messfehler.
 
 Es laeuft immer nur eine Aufgabe gleichzeitig, und zwar in einem eigenen Faden — der Dienst sichert waehrenddessen weiter rotierte Tokens. Eine einmalige Aufgabe ist nach einem **erfolgreichen** Lauf erledigt; scheitert sie, bleibt sie mit der Begruendung stehen. Fehlt ihr Arbeitsverzeichnis, wird sie abgeschaltet statt blind gestartet.
 
@@ -274,7 +275,7 @@ Ausschalten: `systemctl --user disable --now claude-account-sync.service`. Ohne 
 
 ## Sicherheit
 
-Die Profile liegen standardmaessig unter `~/.claude-account-switcher/accounts/`. Verzeichnisse erhalten Modus `0700`, Credential- und Statusdateien Modus `0600`. Schreibvorgaenge erfolgen ueber eine temporaere Datei mit `fsync` und atomarem Rename; parallele Switcher-Aufrufe werden per Dateilock serialisiert.
+Die Profile liegen standardmaessig unter `~/.claude-account-switcher/accounts/`. Verzeichnisse erhalten Modus `0700`, Credential- und Statusdateien Modus `0600`. Schreibvorgaenge erfolgen ueber eine temporaere Datei mit `fsync` und atomarem Rename; parallele Switcher-Aufrufe werden per Dateilock serialisiert. Wer die Sperre nach 20 Sekunden nicht bekommt (`CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS`), bricht mit „Der Account-Switcher ist gerade belegt“ ab, statt still zu warten; nur die Sicherung eines schon erneuerten Logins wartet, bis die Sperre frei ist.
 
 Ein unbekannter aktiver Login wird niemals still ueberschrieben. Der Switcher verlangt zuerst `claude-account save <name>`. Auch ungueltige Ziel-Credentials und fehlgeschlagene Logins veraendern den vorherigen Login nicht.
 

@@ -90,7 +90,8 @@ impl std::fmt::Display for SubscriptionInactive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Kein aktives Claude-Abo bestätigt; mit `claude-account usage` erneut prüfen"
+            "Kein aktives Claude-Abo bestätigt; der Switcher prüft alle 10 Minuten erneut, \
+             ein neuer Login für diesen Account prüft sofort"
         )
     }
 }
@@ -2722,7 +2723,9 @@ impl App {
         }
         gate.until = now.saturating_add(USAGE_REFRESH_ACTIVE_SECONDS);
         atomic_write(&path, &serde_json::to_vec(&gate)?, 0o600)?;
-        let result = usage::fetch(&token);
+        let subscription = gate.subscription.as_ref().map(|check| &check.value);
+        let result = usage::fetch(&token)
+            .and_then(|usage| usage::without_five_hour_only_for_unknown_plans(usage, subscription));
         let finished = unix_timestamp()?;
         if let Some(limited) = result
             .as_ref()
@@ -2739,6 +2742,19 @@ impl App {
             ));
         }
         if let Ok(usage) = result.as_ref() {
+            if usage.five_hour.unlimited
+                && !gate
+                    .cached
+                    .is_some_and(|cached| cached.usage.five_hour.unlimited)
+            {
+                log_event(&format!(
+                    "Auslastung von {}: kein 5-Stunden-Fenster gemeldet, Abo {}",
+                    profile.name,
+                    subscription
+                        .and_then(|value| value.plan.as_deref())
+                        .unwrap_or("-")
+                ));
+            }
             gate.until = 0;
             gate.previous = gate.cached;
             gate.cached = Some(CachedUsage {
@@ -3030,7 +3046,7 @@ impl App {
 
     fn current_window(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         match self.active_usage() {
-            Ok(usage) => usage.five_hour.resets_at,
+            Ok(usage) => usage.job_window(),
             Err(error) => {
                 log_problem(&format!(
                     "Auslastung ist gerade nicht abrufbar ({error:#}); \
@@ -3949,7 +3965,7 @@ impl App {
 
     fn acquire(&self, locking: Locking) -> Result<Option<File>> {
         match locking {
-            Locking::Acquire => self.lock().map(Some),
+            Locking::Acquire => self.lock_waiting().map(Some),
             Locking::AlreadyHeld => Ok(None),
         }
     }
@@ -4293,6 +4309,12 @@ impl App {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn lock_waiting(&self) -> Result<File> {
+        let lock = self.open_lock_file(".lock")?;
+        FileExt::lock_exclusive(&lock).context("Lock konnte nicht gesetzt werden")?;
+        Ok(lock)
     }
 
     fn lock_renewal(&self, name: &str) -> Result<File> {
@@ -4996,10 +5018,10 @@ fn confirmed_window(
     {
         return None;
     }
-    Some(cached.usage.five_hour.resets_at.filter(|reset| {
-        u64::try_from(reset.timestamp()).is_ok_and(|reset| {
-            reset > completed_at && reset <= completed_at.saturating_add(QUOTA_WINDOW_SECONDS)
-        })
+    let span = cached.usage.job_window_seconds();
+    Some(cached.usage.job_window().filter(|reset| {
+        u64::try_from(reset.timestamp())
+            .is_ok_and(|reset| reset > completed_at && reset <= completed_at.saturating_add(span))
     }))
 }
 

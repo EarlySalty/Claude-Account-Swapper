@@ -249,9 +249,7 @@ pub fn window_readiness(
         return blocked;
     }
     if usage.five_hour.unlimited {
-        return rerun_block(last_run_at, now).unwrap_or_else(|| {
-            Readiness::Due("kein 5-Stunden-Limit, nur das Wochenfenster zählt".to_owned())
-        });
+        return unlimited_window_readiness(usage, last_window, last_run_at, now);
     }
     if usage.five_hour.resets_at.is_some() && usage.five_hour.resets_at == last_window {
         return Readiness::Waiting(format!(
@@ -273,6 +271,27 @@ pub fn window_readiness(
             crate::describe_reset(usage.five_hour.resets_at)
         )),
     }
+}
+
+fn unlimited_window_readiness(
+    usage: &Usage,
+    last_window: Option<DateTime<Utc>>,
+    last_run_at: Option<u64>,
+    now: u64,
+) -> Readiness {
+    let window = usage.seven_day.resets_at;
+    if window.is_some() && window == last_window {
+        return Readiness::Waiting(format!(
+            "kein 5-Stunden-Limit, dieses Wochenfenster ist schon bedient ({})",
+            crate::describe_reset(window)
+        ));
+    }
+    rerun_block(last_run_at, now).unwrap_or_else(|| {
+        Readiness::Due(format!(
+            "kein 5-Stunden-Limit, neues Wochenfenster ({:.0}%)",
+            usage.seven_day.utilization
+        ))
+    })
 }
 
 /// Wann der Fenster-Ping laufen darf.
@@ -416,18 +435,28 @@ mod tests {
     }
 
     #[test]
-    fn account_without_five_hour_window_never_pings_and_runs_jobs_by_rerun_gap() {
+    fn account_without_five_hour_window_never_pings_and_runs_jobs_once_per_week_window() {
+        let week = Some(at("2026-08-09T02:00:00Z"));
         let usage = Usage {
             five_hour: Bucket::unlimited(),
-            seven_day: Bucket::new(30.0, Some(at("2026-08-09T02:00:00Z"))),
+            seven_day: Bucket::new(30.0, week),
         };
         let ping = ping_readiness(&usage, 98.0, None, 10_000);
         assert!(!ping.is_due(), "{ping:?}");
         assert!(ping.reason().contains("kein 5-Stunden-Limit"), "{ping:?}");
+        assert_eq!(usage.job_window(), week);
         let due = window_readiness(&usage, 98.0, None, None, 10_000);
         assert!(due.is_due(), "{due:?}");
         let gap = window_readiness(&usage, 98.0, None, Some(9_990), 10_000);
         assert!(!gap.is_due(), "{gap:?}");
+        let served = window_readiness(&usage, 98.0, week, Some(1_000), 100_000);
+        assert!(!served.is_due(), "{served:?}");
+        assert!(served.reason().contains("schon bedient"), "{served:?}");
+        let next_week = Usage {
+            five_hour: Bucket::unlimited(),
+            seven_day: Bucket::new(0.0, None),
+        };
+        assert!(window_readiness(&next_week, 98.0, week, Some(1_000), 100_000).is_due());
         let full = Usage {
             five_hour: Bucket::unlimited(),
             seven_day: Bucket::new(99.0, Some(at("2026-08-09T02:00:00Z"))),

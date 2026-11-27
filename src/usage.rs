@@ -174,12 +174,13 @@ impl Candidate {
     fn describe(&self, threshold: f64) -> String {
         let five_stop = self.stops.five_hour_or(threshold);
         let seven_stop = self.stops.seven_day_or(threshold);
+        let five = match self.usage.five_hour.unlimited {
+            true => "ohne Limit".to_owned(),
+            false => format!("{:.0}%/{five_stop:.0}%", self.usage.five_hour.utilization),
+        };
         let mut text = format!(
-            "5h {:.0}%/{:.0}%, 7d {:.0}%/{:.0}%",
-            self.usage.five_hour.utilization,
-            five_stop,
-            self.usage.seven_day.utilization,
-            seven_stop
+            "5h {five}, 7d {:.0}%/{:.0}%",
+            self.usage.seven_day.utilization, seven_stop
         );
         if self.stops.is_set() {
             text.push_str(if self.stops.hard {
@@ -197,6 +198,20 @@ impl Usage {
         Self {
             five_hour: self.five_hour.settled(now),
             seven_day: self.seven_day.settled(now),
+        }
+    }
+
+    pub fn job_window(&self) -> Option<DateTime<Utc>> {
+        match self.five_hour.unlimited {
+            true => self.seven_day.resets_at,
+            false => self.five_hour.resets_at,
+        }
+    }
+
+    pub fn job_window_seconds(&self) -> u64 {
+        match self.five_hour.unlimited {
+            true => 7 * 24 * 60 * 60,
+            false => 5 * 60 * 60,
         }
     }
 
@@ -717,16 +732,16 @@ pub fn parse_live_account(body: &str) -> Result<LiveAccount> {
     let max = value["account"]["has_claude_max"].as_bool();
     let pro = value["account"]["has_claude_pro"].as_bool();
     let tier = organization["rate_limit_tier"].as_str();
-    let unknown_paid = kind
+    let paid_active = kind
         .and_then(|kind| kind.strip_prefix("claude_"))
-        .filter(|plan| !matches!(*plan, "free" | "max" | "pro" | "team" | "enterprise"))
+        .filter(|plan| !plan.is_empty() && *plan != "free")
         .filter(|_| status == Some("active"));
     let plan = match kind {
         _ if max == Some(true) => Some("max"),
         _ if pro == Some(true) => Some("pro"),
         Some("claude_team") => Some("team"),
         Some("claude_enterprise") => Some("enterprise"),
-        _ => unknown_paid,
+        _ => paid_active,
     };
     let inactive = kind == Some("claude_free")
         || (max != Some(true)
@@ -736,7 +751,7 @@ pub fn parse_live_account(body: &str) -> Result<LiveAccount> {
                 Some("expired" | "unpaid" | "past_due" | "incomplete_expired")
             ))
         || (!matches!(kind, Some("claude_team" | "claude_enterprise"))
-            && unknown_paid.is_none()
+            && paid_active.is_none()
             && max == Some(false)
             && pro == Some(false));
     let reason = Some(format!(
@@ -784,6 +799,25 @@ pub fn parse(body: &str) -> Result<Usage> {
             seven_day,
         }),
         (_, None) => bail!("Auslastungs-API meldet kein Wochenfenster `seven_day`"),
+    }
+}
+
+pub fn without_five_hour_only_for_unknown_plans(
+    usage: Usage,
+    subscription: Option<&Subscription>,
+) -> Result<Usage> {
+    if !usage.five_hour.unlimited {
+        return Ok(usage);
+    }
+    let plan = subscription
+        .filter(|subscription| subscription.active)
+        .and_then(|subscription| subscription.plan.as_deref());
+    match plan {
+        Some(plan) if !matches!(plan, "free" | "max" | "pro" | "team" | "enterprise") => Ok(usage),
+        _ => bail!(
+            "Auslastungs-API meldet kein Fünf-Stunden-Fenster, obwohl das Abo ({}) eines hat",
+            plan.unwrap_or("ungeprüft")
+        ),
     }
 }
 
@@ -1456,6 +1490,66 @@ mod tests {
             seven_day: Bucket::new(99.0, Some(at("2026-08-09T02:00:00Z"))),
         };
         assert!(!blocked.is_free(98.0));
+    }
+
+    #[test]
+    fn missing_five_hour_window_is_accepted_only_for_a_verified_unknown_plan() {
+        let unlimited = Usage {
+            five_hour: Bucket::unlimited(),
+            seven_day: Bucket::new(10.0, None),
+        };
+        let subscription = |active: bool, plan: Option<&str>| Subscription {
+            active,
+            plan: plan.map(str::to_owned),
+            reason: None,
+        };
+        assert!(
+            without_five_hour_only_for_unknown_plans(
+                unlimited,
+                Some(&subscription(true, Some("ultra")))
+            )
+            .is_ok()
+        );
+        for plan in ["max", "pro", "team", "enterprise", "free"] {
+            assert!(
+                without_five_hour_only_for_unknown_plans(
+                    unlimited,
+                    Some(&subscription(true, Some(plan)))
+                )
+                .is_err(),
+                "{plan}"
+            );
+        }
+        assert!(without_five_hour_only_for_unknown_plans(unlimited, None).is_err());
+        assert!(
+            without_five_hour_only_for_unknown_plans(
+                unlimited,
+                Some(&subscription(false, Some("ultra")))
+            )
+            .is_err()
+        );
+        assert!(
+            without_five_hour_only_for_unknown_plans(unlimited, Some(&subscription(true, None)))
+                .is_err()
+        );
+        let windowed = Usage {
+            five_hour: Bucket::new(50.0, None),
+            seven_day: Bucket::new(10.0, None),
+        };
+        assert!(without_five_hour_only_for_unknown_plans(windowed, None).is_ok());
+    }
+
+    #[test]
+    fn active_paid_organization_wins_over_lagging_account_flags() {
+        for (kind, plan) in [("claude_max", "max"), ("claude_pro", "pro")] {
+            let account = parse_live_account(&serde_json::json!({
+                "account":{"email":"test@example.test","has_claude_max":false,"has_claude_pro":false},
+                "organization":{"uuid":"org","organization_type":kind,"subscription_status":"active","rate_limit_tier":"default_claude_max_5x"}
+            }).to_string()).expect("profile");
+            let subscription = account.subscription.expect("entitlement");
+            assert!(subscription.active, "{kind}");
+            assert_eq!(subscription.plan.as_deref(), Some(plan));
+        }
     }
 
     #[test]

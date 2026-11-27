@@ -1185,15 +1185,13 @@ impl App {
         if !quota_hook_owns(&input, &catalog) {
             return Ok(None);
         }
-        if matches!(input.hook_event_name.as_str(), "Stop" | "PostToolUse") {
-            self.check_config_file()?;
-            let config = self.load_config();
-            if config.limit_compact.enabled {
-                let active = self.hook_active_profile();
-                let levels = self.cached_levels_for(active.as_deref())?;
-                let verdict = verdict(&config, &levels, active.as_deref());
-                self.enter_or_release(&config, &levels, &verdict, unix_timestamp()?)?;
-            }
+        if matches!(input.hook_event_name.as_str(), "Stop" | "PostToolUse")
+            && let Err(error) = self.evaluate_in_hook()
+            && (state.active || input.hook_event_name == "Stop")
+        {
+            log_problem(&format!(
+                "Limitbewertung im Hook fehlgeschlagen: {error:#}; es gilt der gespeicherte Pausenstand"
+            ));
         }
         let state = self.load_limit_state()?;
         if !state.active && state.sessions.is_empty() && state.compacting_sessions.is_empty() {
@@ -1206,6 +1204,18 @@ impl App {
         let reply = self
             .update_limit_state(|state| hook_reply_with(&input, state, now, blocked, &catalog))?;
         Ok(reply.map(|value| value.to_string()))
+    }
+
+    fn evaluate_in_hook(&self) -> Result<()> {
+        self.check_config_file()?;
+        let config = self.load_config();
+        if config.limit_compact.enabled {
+            let active = self.hook_active_profile();
+            let levels = self.cached_levels_for(active.as_deref())?;
+            let verdict = verdict(&config, &levels, active.as_deref());
+            self.enter_or_release(&config, &levels, &verdict, unix_timestamp()?)?;
+        }
+        Ok(())
     }
 
     fn blocked_now(&self) -> Result<bool> {
@@ -2060,6 +2070,49 @@ mod tests {
             assert!(!verdict(&config, &levels, Some("b")).at_limit);
             assert!(!verdict(&config, &levels, None).at_limit);
         }
+    }
+
+    #[test]
+    fn broken_config_during_an_active_pause_still_blocks_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = crate::App::with_paths(crate::Paths {
+            credentials: temp.path().join("credentials"),
+            claude_json: temp.path().join("identity"),
+            store: temp.path().join("store"),
+            claude_bin: temp.path().join("must-not-run"),
+        });
+        let credentials = br#"{"claudeAiOauth":{"refreshToken":"local-test-token"}}"#;
+        fs::write(&app.paths.credentials, credentials).unwrap();
+        let profile: crate::Profile = serde_json::from_value(json!({
+            "name":"active", "email":"test@example.test", "org_id":"org", "saved_at":1,
+            "credential_fingerprint": crate::credential_fingerprint(credentials).unwrap()
+        }))
+        .unwrap();
+        app.write_profile(&profile).unwrap();
+        app.write_state(&crate::State {
+            current: Some(profile.name.clone()),
+        })
+        .unwrap();
+        app.update_config(|config| {
+            config.limit_compact.enabled = true;
+            config.auto_switch = false;
+        })
+        .unwrap();
+        app.write_cached_usage(
+            "active",
+            usage(97.0, 0.0).unwrap().usage,
+            unix_timestamp().unwrap(),
+        );
+        let event = |kind| {
+            json!({"hook_event_name":kind,"session_id":"s","model":"claude-opus-4-6"}).to_string()
+        };
+        assert!(app.hook(&event("Stop")).unwrap().unwrap().contains("block"));
+        assert!(app.load_limit_state().unwrap().active);
+        fs::write(app.config_path(), "{ kaputt").unwrap();
+        assert!(app.hook(&event("PostToolUse")).is_ok());
+        assert!(app.hook(&event("Stop")).is_ok());
+        assert!(app.load_limit_state().unwrap().active);
+        assert!(app.blocked_now().unwrap_or(true));
     }
 
     #[test]

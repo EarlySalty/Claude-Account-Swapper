@@ -3995,3 +3995,35 @@ fn saving_a_fresh_login_drops_the_old_inactive_subscription_verdict() {
     assert!(saved["subscription"].is_null(), "{saved}");
     assert_eq!(saved["subscription_retry_at"], 0);
 }
+
+#[test]
+fn renewal_waits_for_a_busy_switcher_instead_of_dropping_the_rotated_login() {
+    use fs2::FileExt;
+    let harness = Harness::new();
+    harness.set_active("idle@example.test", "access-idle", "refresh-idle");
+    assert_success(&harness.run(&["save", "idle"]));
+    harness.set_active("aktiv@example.test", "access-aktiv", "refresh-aktiv");
+    assert_success(&harness.run(&["save", "aktiv"]));
+    let child = harness
+        .command()
+        .args(["keepalive", "--max-age-days", "0"])
+        .env("FAKE_PROMPT_HANG", "2")
+        .env("CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS", "300")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("keepalive");
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let lock = fs::File::open(harness.store.join(".lock")).expect("lock file");
+    lock.lock_exclusive().expect("hold lock");
+    std::thread::sleep(std::time::Duration::from_millis(3000));
+    FileExt::unlock(&lock).expect("unlock");
+    let output = child.wait_with_output().expect("keepalive output");
+    assert_success(&output);
+    let idle = String::from_utf8(fs::read(harness.saved_credentials("idle")).expect("idle"))
+        .expect("utf8");
+    assert!(
+        idle.contains("refresh-renewed"),
+        "der rotierte Login muss nach dem Warten gesichert werden: {idle}"
+    );
+}
