@@ -46,6 +46,7 @@ pub struct LimitState {
     pub compacted: BTreeMap<String, u64>,
     pub compacting_sessions: BTreeMap<String, u64>,
     pub inspected: BTreeMap<String, String>,
+    pub identity_missing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1210,7 +1211,7 @@ impl App {
         self.check_config_file()?;
         let config = self.load_config();
         if config.limit_compact.enabled {
-            let active = self.hook_active_profile();
+            let active = self.hook_identity();
             let levels = self.cached_levels_for(active.as_deref())?;
             let verdict = verdict(&config, &levels, active.as_deref());
             self.enter_or_release(&config, &levels, &verdict, unix_timestamp()?)?;
@@ -1238,10 +1239,32 @@ impl App {
                 }
             }
         } else {
-            self.hook_active_profile()
+            self.hook_identity()
         };
         let levels = self.cached_levels_for(active.as_deref())?;
         Ok(still_blocked(&config, &levels, || active))
+    }
+
+    fn hook_identity(&self) -> Option<String> {
+        let active = self.hook_active_profile();
+        let missing = active.is_none();
+        let changed = self.update_limit_state(|state| {
+            let changed = state.identity_missing != missing;
+            state.identity_missing = missing;
+            changed
+        });
+        if changed.unwrap_or(false) {
+            if missing {
+                log_problem(
+                    "Aktiver Login passt zu keinem gespeicherten Profil; die Quotenpause greift erst nach dem nächsten Abgleich",
+                );
+            } else {
+                log_problem(
+                    "Aktiver Login wieder einem Profil zugeordnet; die Quotenpause greift wieder",
+                );
+            }
+        }
+        active
     }
 
     fn hook_active_profile(&self) -> Option<String> {
@@ -2079,7 +2102,7 @@ mod tests {
             credentials: temp.path().join("credentials"),
             claude_json: temp.path().join("identity"),
             store: temp.path().join("store"),
-            claude_bin: temp.path().join("must-not-run"),
+            claude_bin: spawn_trap(temp.path()),
         });
         let credentials = br#"{"claudeAiOauth":{"refreshToken":"local-test-token"}}"#;
         fs::write(&app.paths.credentials, credentials).unwrap();
@@ -2113,6 +2136,7 @@ mod tests {
         assert!(app.hook(&event("Stop")).is_ok());
         assert!(app.load_limit_state().unwrap().active);
         assert!(app.blocked_now().unwrap_or(true));
+        assert_never_spawned(temp.path());
     }
 
     #[test]
@@ -2122,7 +2146,7 @@ mod tests {
             credentials: temp.path().join("credentials"),
             claude_json: temp.path().join("identity"),
             store: temp.path().join("store"),
-            claude_bin: temp.path().join("must-not-run"),
+            claude_bin: spawn_trap(temp.path()),
         });
         let credentials = br#"{"claudeAiOauth":{"refreshToken":"local-test-token"}}"#;
         fs::write(&app.paths.credentials, credentials).unwrap();
@@ -2168,6 +2192,7 @@ mod tests {
         )
         .unwrap();
         assert!(app.hook_active_profile().is_none());
+        assert_never_spawned(temp.path());
     }
 
     #[test]
@@ -2209,7 +2234,7 @@ mod tests {
             credentials: temp.path().join("credentials"),
             claude_json: temp.path().join("identity"),
             store: temp.path().join("store"),
-            claude_bin: temp.path().join("unused"),
+            claude_bin: spawn_trap(temp.path()),
         });
         let profile = |name, org, stop| {
             serde_json::from_value::<crate::Profile>(serde_json::json!({
@@ -2306,8 +2331,76 @@ mod tests {
         assert!(!app.blocked_now().expect("hook check without auth binary"));
         std::fs::write(app.state_path(), b"{").expect("broken optional selection hint");
         assert!(!app.blocked_now().expect("hook check without optional hint"));
+        assert_never_spawned(temp.path());
     }
     use super::*;
+
+    fn spawn_trap(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("claude-spawn-trap");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nprintf '%s' '{{\"loggedIn\":true,\"email\":\"test@example.test\",\"orgId\":\"org\"}}'\n",
+            dir.join("claude-spawned").display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+
+    fn assert_never_spawned(dir: &Path) {
+        assert!(
+            !dir.join("claude-spawned").exists(),
+            "hook path started the claude binary"
+        );
+    }
+
+    #[test]
+    fn hook_paths_never_start_claude_with_or_without_auto_switch() {
+        for auto_switch in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let app = crate::App::with_paths(crate::Paths {
+                credentials: temp.path().join("credentials"),
+                claude_json: temp.path().join("identity"),
+                store: temp.path().join("store"),
+                claude_bin: spawn_trap(temp.path()),
+            });
+            let credentials = br#"{"claudeAiOauth":{"refreshToken":"local-test-token"}}"#;
+            fs::write(&app.paths.credentials, credentials).unwrap();
+            for name in ["active", "spare"] {
+                let profile: crate::Profile = serde_json::from_value(json!({
+                    "name":name, "email":format!("{name}@example.test"), "org_id":name, "saved_at":1,
+                    "credential_fingerprint": (name == "active")
+                        .then(|| crate::credential_fingerprint(credentials).unwrap())
+                }))
+                .unwrap();
+                app.write_profile(&profile).unwrap();
+            }
+            app.write_state(&crate::State {
+                current: Some("active".to_owned()),
+            })
+            .unwrap();
+            app.update_config(|config| {
+                config.limit_compact.enabled = true;
+                config.auto_switch = auto_switch;
+            })
+            .unwrap();
+            let now = unix_timestamp().unwrap();
+            app.write_cached_usage("active", usage(97.0, 0.0).unwrap().usage, now);
+            app.write_cached_usage("spare", usage(0.0, 0.0).unwrap().usage, now);
+            let event = |kind| {
+                json!({"hook_event_name":kind,"session_id":"s","model":"claude-opus-4-6"})
+                    .to_string()
+            };
+            let stop = app.hook(&event("Stop")).unwrap();
+            assert_eq!(
+                stop.is_some_and(|reply| reply.contains("block")),
+                !auto_switch
+            );
+            assert!(app.hook(&event("PostToolUse")).is_ok());
+            assert_eq!(app.blocked_now().unwrap(), !auto_switch);
+            assert_never_spawned(temp.path());
+        }
+    }
 
     fn hook_reply(input: &HookInput, state: &mut LimitState, now: u64) -> Option<Value> {
         hook_reply_with(input, state, now, true, &ClaudeModels::default())
