@@ -3941,3 +3941,57 @@ fn inactive_account_recovers_into_a_soft_reserve() {
     assert_success(&output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Wechsel zu personal"));
 }
+
+#[test]
+fn busy_switcher_fails_fast_with_a_clear_message_instead_of_waiting_silently() {
+    use fs2::FileExt;
+    let harness = Harness::new();
+    harness.set_active("busy@example.test", "access-busy", "refresh-busy");
+    assert_success(&harness.run(&["save", "busy"]));
+    let lock = fs::File::open(harness.store.join(".lock")).expect("lock file");
+    lock.lock_exclusive().expect("hold lock");
+    let started = std::time::Instant::now();
+    let output = harness
+        .command()
+        .env("CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS", "300")
+        .args(["save", "busy"])
+        .output()
+        .expect("save command");
+    assert!(!output.status.success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("gerade belegt"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    FileExt::unlock(&lock).expect("unlock");
+    assert_success(&harness.run(&["save", "busy"]));
+}
+
+#[test]
+fn saving_a_fresh_login_drops_the_old_inactive_subscription_verdict() {
+    use sha2::{Digest, Sha256};
+    let harness = Harness::new();
+    harness.set_active("renewed@example.test", "access-old", "refresh-old");
+    assert_success(&harness.run(&["save", "renewed"]));
+    let identity = format!("v2:{}", json!(["renewed@example.test", null]));
+    let gate = harness.store.join(format!(
+        "usage-gate-{:x}.json",
+        Sha256::digest(identity.as_bytes())
+    ));
+    fs::write(
+        &gate,
+        serde_json::to_vec(&json!({
+            "subscription": {"value": {"active": false, "plan": null}, "checked_at": 1},
+            "subscription_retry_at": 4_102_444_800u64
+        }))
+        .expect("gate json"),
+    )
+    .expect("write gate");
+    harness.set_active("renewed@example.test", "access-new", "refresh-new");
+    assert_success(&harness.run(&["save", "renewed"]));
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&gate).expect("read gate")).expect("parse gate");
+    assert!(saved["subscription"].is_null(), "{saved}");
+    assert_eq!(saved["subscription_retry_at"], 0);
+}

@@ -22,20 +22,32 @@ const DEFAULT_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// Ein Limitfenster: wie voll es ist und wann es sich zuruecksetzt.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Bucket {
-    /// Auslastung in Prozent.
     pub utilization: f64,
-    /// Fehlt, solange in diesem Fenster nichts verbraucht wurde: dann laeuft gar keine Frist,
-    /// die zuruecksetzen koennte. Die API liefert dafuer `null`.
     pub resets_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlimited: bool,
 }
 
 impl Bucket {
+    pub fn new(utilization: f64, resets_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            utilization,
+            resets_at,
+            unlimited: false,
+        }
+    }
+
+    pub fn unlimited() -> Self {
+        Self {
+            utilization: 0.0,
+            resets_at: None,
+            unlimited: true,
+        }
+    }
+
     fn settled(self, now: DateTime<Utc>) -> Self {
         match self.resets_at {
-            Some(resets_at) if resets_at <= now => Self {
-                utilization: 0.0,
-                resets_at: None,
-            },
+            Some(resets_at) if resets_at <= now => Self::new(0.0, None),
             _ => self,
         }
     }
@@ -641,6 +653,8 @@ pub struct LiveAccount {
 pub struct Subscription {
     pub active: bool,
     pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 pub fn fetch_live_account(access_token: &str) -> Result<LiveAccount> {
@@ -702,12 +716,17 @@ pub fn parse_live_account(body: &str) -> Result<LiveAccount> {
     let status = organization["subscription_status"].as_str();
     let max = value["account"]["has_claude_max"].as_bool();
     let pro = value["account"]["has_claude_pro"].as_bool();
+    let tier = organization["rate_limit_tier"].as_str();
+    let unknown_paid = kind
+        .and_then(|kind| kind.strip_prefix("claude_"))
+        .filter(|plan| !matches!(*plan, "free" | "max" | "pro" | "team" | "enterprise"))
+        .filter(|_| status == Some("active"));
     let plan = match kind {
         _ if max == Some(true) => Some("max"),
         _ if pro == Some(true) => Some("pro"),
         Some("claude_team") => Some("team"),
         Some("claude_enterprise") => Some("enterprise"),
-        _ => None,
+        _ => unknown_paid,
     };
     let inactive = kind == Some("claude_free")
         || (max != Some(true)
@@ -717,12 +736,22 @@ pub fn parse_live_account(body: &str) -> Result<LiveAccount> {
                 Some("expired" | "unpaid" | "past_due" | "incomplete_expired")
             ))
         || (!matches!(kind, Some("claude_team" | "claude_enterprise"))
+            && unknown_paid.is_none()
             && max == Some(false)
             && pro == Some(false));
+    let reason = Some(format!(
+        "organization_type={}, subscription_status={}, rate_limit_tier={}, has_claude_max={}, has_claude_pro={}",
+        kind.unwrap_or("-"),
+        status.unwrap_or("-"),
+        tier.unwrap_or("-"),
+        max.map_or("-".to_owned(), |value| value.to_string()),
+        pro.map_or("-".to_owned(), |value| value.to_string()),
+    ));
     let subscription = if inactive {
         Some(Subscription {
             active: false,
             plan: None,
+            reason,
         })
     } else if status == Some("canceled") && max != Some(true) && pro != Some(true) {
         None
@@ -730,6 +759,7 @@ pub fn parse_live_account(body: &str) -> Result<LiveAccount> {
         plan.map(|plan| Subscription {
             active: true,
             plan: Some(plan.to_owned()),
+            reason,
         })
     };
     Ok(LiveAccount {
@@ -739,23 +769,32 @@ pub fn parse_live_account(body: &str) -> Result<LiveAccount> {
     })
 }
 
-/// Liest die beiden interessanten Fenster aus der Antwort.
-///
-/// Die API liefert etliche weitere Felder, die kommen und gehen; deshalb wird gezielt gelesen
-/// statt die ganze Antwort in eine Struktur zu zwingen, die beim naechsten Zusatzfeld bricht.
 pub fn parse(body: &str) -> Result<Usage> {
     let value: Value =
         serde_json::from_str(body).context("Auslastungs-API lieferte kein gueltiges JSON")?;
-    Ok(Usage {
-        five_hour: bucket(&value, "five_hour")?,
-        seven_day: bucket(&value, "seven_day")?,
-    })
+    let five_hour = window(&value, "five_hour")?;
+    let seven_day = window(&value, "seven_day")?;
+    match (five_hour, seven_day) {
+        (Some(five_hour), Some(seven_day)) => Ok(Usage {
+            five_hour,
+            seven_day,
+        }),
+        (None, Some(seven_day)) => Ok(Usage {
+            five_hour: Bucket::unlimited(),
+            seven_day,
+        }),
+        (_, None) => bail!("Auslastungs-API meldet kein Wochenfenster `seven_day`"),
+    }
 }
 
-fn bucket(value: &Value, field: &str) -> Result<Bucket> {
-    let bucket = value
-        .get(field)
-        .with_context(|| format!("Auslastungs-API meldet kein Feld `{field}`"))?;
+fn window(value: &Value, field: &str) -> Result<Option<Bucket>> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(bucket) => self::bucket(bucket, field).map(Some),
+    }
+}
+
+fn bucket(bucket: &Value, field: &str) -> Result<Bucket> {
     let utilization = bucket
         .get("utilization")
         .and_then(Value::as_f64)
@@ -763,7 +802,6 @@ fn bucket(value: &Value, field: &str) -> Result<Bucket> {
     if utilization < 0.0 {
         bail!("Auslastung von `{field}` darf nicht negativ sein");
     }
-    // `resets_at` fehlt bei einem ungenutzten Fenster; nur ein *unlesbarer* Wert ist ein Fehler.
     let resets_at = match bucket.get("resets_at").and_then(Value::as_str) {
         Some(text) => Some(
             DateTime::parse_from_rfc3339(text)
@@ -772,10 +810,7 @@ fn bucket(value: &Value, field: &str) -> Result<Bucket> {
         ),
         None => None,
     };
-    Ok(Bucket {
-        utilization,
-        resets_at,
-    })
+    Ok(Bucket::new(utilization, resets_at))
 }
 
 #[cfg(test)]
@@ -922,14 +957,8 @@ mod tests {
 
     fn usage_at(five: f64, seven: f64, five_reset: &str, seven_reset: &str) -> Usage {
         Usage {
-            five_hour: Bucket {
-                utilization: five,
-                resets_at: Some(at(five_reset)),
-            },
-            seven_day: Bucket {
-                utilization: seven,
-                resets_at: Some(at(seven_reset)),
-            },
+            five_hour: Bucket::new(five, Some(at(five_reset))),
+            seven_day: Bucket::new(seven, Some(at(seven_reset))),
         }
     }
 
@@ -1234,14 +1263,8 @@ mod tests {
     #[test]
     fn ohne_datierbaren_reset_gewinnt_ein_account_das_warten_nicht() {
         let unklar = Usage {
-            five_hour: Bucket {
-                utilization: 100.0,
-                resets_at: None,
-            },
-            seven_day: Bucket {
-                utilization: 10.0,
-                resets_at: None,
-            },
+            five_hour: Bucket::new(100.0, None),
+            seven_day: Bucket::new(10.0, None),
         };
         let accounts = accounts(&[
             (
@@ -1393,11 +1416,67 @@ mod tests {
     }
 
     #[test]
-    fn fehlende_felder_sind_ein_fehler_und_kein_stiller_nullwert() {
+    fn missing_weekly_window_or_broken_json_is_an_error() {
         assert!(
-            parse(r#"{"seven_day":{"utilization":1.0,"resets_at":"2026-08-03T21:00:00Z"}}"#)
+            parse(r#"{"five_hour":{"utilization":1.0,"resets_at":"2026-08-03T21:00:00Z"}}"#)
                 .is_err()
         );
+        assert!(parse(r#"{"five_hour":null,"seven_day":null}"#).is_err());
+        assert!(
+            parse(r#"{"five_hour":{"resets_at":null},"seven_day":{"utilization":1.0}}"#).is_err()
+        );
         assert!(parse("kein json").is_err());
+    }
+
+    #[test]
+    fn plan_without_five_hour_window_is_unlimited_there_and_eligible() {
+        for body in [
+            r#"{"seven_day":{"utilization":40.0,"resets_at":"2026-08-09T02:00:00Z"},"limits":[{"kind":"weekly_all","percent":40,"is_active":true}]}"#,
+            r#"{"five_hour":null,"seven_day":{"utilization":40.0,"resets_at":"2026-08-09T02:00:00Z"},"seven_day_opus":null}"#,
+        ] {
+            let usage = parse(body).expect("ultra-shaped usage");
+            assert!(usage.five_hour.unlimited);
+            assert_eq!(usage.five_hour.utilization, 0.0);
+            assert_eq!(usage.five_hour.resets_at, None);
+            assert_eq!(usage.seven_day.utilization, 40.0);
+            assert!(usage.is_free(98.0));
+            let stored = serde_json::to_string(&usage).expect("serialize");
+            let restored: Usage = serde_json::from_str(&stored).expect("deserialize");
+            assert_eq!(restored, usage);
+        }
+        let full = parse(r#"{"five_hour":{"utilization":10.0,"resets_at":null},"seven_day":{"utilization":1.0,"resets_at":null}}"#).expect("usage");
+        assert!(!full.five_hour.unlimited);
+        assert!(
+            !serde_json::to_string(&full)
+                .expect("serialize")
+                .contains("unlimited")
+        );
+        let blocked = Usage {
+            five_hour: Bucket::unlimited(),
+            seven_day: Bucket::new(99.0, Some(at("2026-08-09T02:00:00Z"))),
+        };
+        assert!(!blocked.is_free(98.0));
+    }
+
+    #[test]
+    fn unknown_active_paid_plan_is_not_reported_inactive() {
+        let account = parse_live_account(&serde_json::json!({
+            "account":{"email":"test@example.test","has_claude_max":false,"has_claude_pro":false},
+            "organization":{"uuid":"org","organization_type":"claude_ultra","subscription_status":"active","rate_limit_tier":"default_claude_ultra"}
+        }).to_string()).expect("profile");
+        let subscription = account.subscription.expect("entitlement");
+        assert!(subscription.active);
+        assert_eq!(subscription.plan.as_deref(), Some("ultra"));
+        assert!(
+            subscription
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("organization_type=claude_ultra"))
+        );
+        let lapsed = parse_live_account(&serde_json::json!({
+            "account":{"email":"test@example.test","has_claude_max":false,"has_claude_pro":false},
+            "organization":{"uuid":"org","organization_type":"claude_ultra","subscription_status":"canceled"}
+        }).to_string()).expect("profile");
+        assert!(lapsed.subscription.is_none_or(|value| !value.active));
     }
 }

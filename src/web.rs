@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, DirBuilder};
 use std::io::Read;
+use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -17,14 +18,13 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use crate::config::Config;
 use crate::jobs::JobKind;
 use crate::usage::Stops;
-use crate::{App, JobOptions};
+use crate::{App, JobOptions, LoginMode, SwitcherBusy};
 
 pub const DEFAULT_ALLOWED_HOST: &str = "v50671-kde";
 const SOCKET_DIR_NAME: &str = ".claude-account-web";
 const SOCKET_FILE_NAME: &str = "web.sock";
 const SOCKET_MODE: u32 = 0o660;
 const SOCKET_DIR_MODE: u32 = 0o750;
-const LOCAL_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const TASK_HISTORY: usize = 24;
 const RUNNING: &str = "läuft";
@@ -65,6 +65,8 @@ struct NameRequest {
 struct LoginRequest {
     name: String,
     mode: String,
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,13 +157,41 @@ pub fn serve(app: &App, socket: Option<PathBuf>, allowed_hosts: Vec<String>) -> 
     let app = Arc::new(app.clone());
     let tasks = Arc::new(TaskStore::default());
     let allowed_hosts = Arc::new(allowed_hosts);
+    let own_addresses = Arc::new(own_addresses());
     for request in server.incoming_requests() {
         let app = Arc::clone(&app);
         let tasks = Arc::clone(&tasks);
         let allowed_hosts = Arc::clone(&allowed_hosts);
-        thread::spawn(move || handle_request(request, app, tasks, allowed_hosts));
+        let own_addresses = Arc::clone(&own_addresses);
+        thread::spawn(move || handle_request(request, app, tasks, allowed_hosts, own_addresses));
     }
     Ok(())
+}
+
+fn own_addresses() -> Vec<IpAddr> {
+    let listed = Command::new("hostname")
+        .arg("-I")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    listed
+        .split_whitespace()
+        .filter_map(|address| address.parse().ok())
+        .collect()
+}
+
+fn client_is_host(forwarded_for: Option<&str>, own_addresses: &[IpAddr]) -> bool {
+    let Some(forwarded_for) = forwarded_for else {
+        return true;
+    };
+    forwarded_for
+        .split(',')
+        .next()
+        .map(str::trim)
+        .and_then(|address| address.parse::<IpAddr>().ok())
+        .is_some_and(|address| address.is_loopback() || own_addresses.contains(&address))
 }
 
 fn default_socket_path() -> Result<PathBuf> {
@@ -212,8 +242,10 @@ fn handle_request(
     app: Arc<App>,
     tasks: Arc<TaskStore>,
     allowed_hosts: Arc<Vec<String>>,
+    own_addresses: Arc<Vec<IpAddr>>,
 ) {
-    let response = match route(&mut request, &app, &tasks, &allowed_hosts) {
+    let local = client_is_host(header_value(&request, "X-Forwarded-For"), &own_addresses);
+    let response = match route(&mut request, &app, &tasks, &allowed_hosts, local) {
         Ok(response) => response,
         Err((status, message)) => json_response(status, &serde_json::json!({"error": message})),
     };
@@ -225,6 +257,7 @@ fn route(
     app: &App,
     tasks: &Arc<TaskStore>,
     allowed_hosts: &[String],
+    local: bool,
 ) -> std::result::Result<Response<std::io::Cursor<Vec<u8>>>, (StatusCode, String)> {
     let host = header_value(request, "Host");
     if !host_allowed(host, allowed_hosts) {
@@ -258,6 +291,7 @@ fn route(
                     "tasks".into(),
                     serde_json::to_value(task_snapshot(tasks)).unwrap_or_default(),
                 );
+                object.insert("clientIsHost".into(), local.into());
             }
             Ok(json_response(StatusCode(200), &dashboard))
         }
@@ -304,7 +338,7 @@ fn route(
                     "Die Anfrage stammt nicht von dieser Seite.".into(),
                 ));
             }
-            dispatch_post(request, app, tasks, path)
+            dispatch_post(request, app, tasks, path, local)
         }
         _ => Err((StatusCode(404), "Diese Seite wurde nicht gefunden.".into())),
     }
@@ -315,7 +349,15 @@ fn dispatch_post(
     app: &App,
     tasks: &Arc<TaskStore>,
     path: &str,
+    local: bool,
 ) -> std::result::Result<Response<std::io::Cursor<Vec<u8>>>, (StatusCode, String)> {
+    if matches!(
+        path,
+        "/api/accounts/save" | "/api/accounts/switch" | "/api/accounts/limits"
+    ) && let Some(running) = running_login(tasks)
+    {
+        return Ok(login_busy_response(running));
+    }
     match path {
         "/api/accounts/save" => {
             let input: NameRequest = read_json(request)?;
@@ -324,20 +366,26 @@ fn dispatch_post(
         }
         "/api/accounts/login" => {
             let input: LoginRequest = read_json(request)?;
-            match input.mode.as_str() {
+            let mode = match input.mode.as_str() {
+                "local" if local => LoginMode::Local,
                 "local" => {
-                    let name = input.name;
-                    let task = start_task(tasks, "Login (lokal)", move |app| {
-                        app.login_within(&name, Some(LOCAL_LOGIN_TIMEOUT))?;
-                        Ok(format!("Login für {name} abgeschlossen."))
-                    });
-                    Ok(task_response(task))
+                    return Err((
+                        StatusCode(403),
+                        "Lokal geht nur direkt an diesem Rechner. Bitte Device Code verwenden."
+                            .into(),
+                    ));
                 }
-                "device" => Ok(task_response(start_device_login_task(tasks, input.name))),
-                _ => Err((
-                    StatusCode(400),
-                    "Bitte Lokal oder Device Code als Anmeldemethode wählen.".into(),
-                )),
+                "device" => LoginMode::Device,
+                _ => {
+                    return Err((
+                        StatusCode(400),
+                        "Bitte Lokal oder Device Code als Anmeldemethode wählen.".into(),
+                    ));
+                }
+            };
+            match start_login_task(tasks, input.name, mode, input.replace) {
+                Ok(task) => Ok(task_response(task)),
+                Err(running) => Ok(login_busy_response(running)),
             }
         }
         "/api/accounts/login/complete" => {
@@ -354,18 +402,10 @@ fn dispatch_post(
                 .lock()
                 .ok()
                 .and_then(|inputs| inputs.get(&input.task_id).cloned())
-                .ok_or_else(|| {
-                    (
-                        StatusCode(404),
-                        "Dieser Device-Code-Login läuft nicht mehr.".into(),
-                    )
-                })?;
-            sender.send(Some(code.to_owned())).map_err(|_| {
-                (
-                    StatusCode(404),
-                    "Dieser Device-Code-Login läuft nicht mehr.".into(),
-                )
-            })?;
+                .ok_or_else(|| (StatusCode(404), "Dieser Login läuft nicht mehr.".into()))?;
+            sender
+                .send(Some(code.to_owned()))
+                .map_err(|_| (StatusCode(404), "Dieser Login läuft nicht mehr.".into()))?;
             Ok(message_response("Code wurde an Claude Code übergeben."))
         }
         "/api/accounts/login/cancel" => {
@@ -375,19 +415,11 @@ fn dispatch_post(
                 .lock()
                 .ok()
                 .and_then(|inputs| inputs.get(&input.task_id).cloned())
-                .ok_or_else(|| {
-                    (
-                        StatusCode(404),
-                        "Dieser Device-Code-Login läuft nicht mehr.".into(),
-                    )
-                })?;
-            sender.send(None).map_err(|_| {
-                (
-                    StatusCode(404),
-                    "Dieser Device-Code-Login läuft nicht mehr.".into(),
-                )
-            })?;
-            Ok(message_response("Device-Code-Login wird abgebrochen."))
+                .ok_or_else(|| (StatusCode(404), "Dieser Login läuft nicht mehr.".into()))?;
+            sender
+                .send(None)
+                .map_err(|_| (StatusCode(404), "Dieser Login läuft nicht mehr.".into()))?;
+            Ok(message_response("Login wird abgebrochen."))
         }
         "/api/accounts/switch" => {
             let input: SwitchRequest = read_json(request)?;
@@ -605,22 +637,66 @@ fn start_task(
     task
 }
 
-fn start_device_login_task(store: &Arc<TaskStore>, name: String) -> WebTask {
+fn running_login(store: &TaskStore) -> Option<u64> {
+    store
+        .device_login_inputs
+        .lock()
+        .ok()
+        .and_then(|inputs| inputs.keys().copied().min())
+}
+
+fn login_busy_response(running: u64) -> Response<std::io::Cursor<Vec<u8>>> {
+    json_response(
+        StatusCode(409),
+        &serde_json::json!({
+            "error": "Es läuft schon ein Login. Schließe ihn ab, brich ihn ab oder ersetze ihn durch einen neuen.",
+            "runningTaskId": running,
+        }),
+    )
+}
+
+fn claim_login_slot(
+    store: &TaskStore,
+    mode: LoginMode,
+    replace: bool,
+) -> std::result::Result<(WebTask, mpsc::Receiver<Option<String>>), u64> {
+    let (input_tx, input_rx) = mpsc::channel();
+    let mut inputs = store
+        .device_login_inputs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(running) = inputs.keys().copied().min() {
+        if !replace {
+            return Err(running);
+        }
+        for sender in inputs.values() {
+            let _ = sender.send(None);
+        }
+    }
     let task = register_task(
         store,
-        "Login mit Device Code",
+        match mode {
+            LoginMode::Device => "Login mit Device Code",
+            LoginMode::Local => "Login (lokal)",
+        },
         "Claude-Code-Login wird gestartet …".into(),
     );
-    let id = task.id;
+    inputs.insert(task.id, input_tx);
+    Ok((task, input_rx))
+}
 
-    let (input_tx, input_rx) = mpsc::channel();
-    if let Ok(mut inputs) = store.device_login_inputs.lock() {
-        inputs.insert(id, input_tx);
-    }
+fn start_login_task(
+    store: &Arc<TaskStore>,
+    name: String,
+    mode: LoginMode,
+    replace: bool,
+) -> std::result::Result<WebTask, u64> {
+    let (task, input_rx) = claim_login_slot(store, mode, replace)?;
+    let id = task.id;
     let store = Arc::clone(store);
     thread::spawn(move || {
         let result = match App::discover() {
-            Ok(app) => app.login_device(&name, input_rx, |url| {
+            Ok(app) => app.login_piped(&name, mode, input_rx, |url| {
                 if let Ok(mut tasks) = store.tasks.lock()
                     && let Some(task) = tasks.iter_mut().find(|task| task.id == id)
                 {
@@ -650,7 +726,7 @@ fn start_device_login_task(store: &Arc<TaskStore>, name: String) -> WebTask {
             }
         }
     });
-    task
+    Ok(task)
 }
 
 fn register_task(store: &TaskStore, action: &str, message: String) -> WebTask {
@@ -799,7 +875,10 @@ fn add_header(response: &mut Response<std::io::Cursor<Vec<u8>>>, name: &str, val
 }
 
 fn internal_error(error: anyhow::Error) -> (StatusCode, String) {
-    (StatusCode(400), format!("{error:#}"))
+    match error.downcast_ref::<SwitcherBusy>() {
+        Some(_) => (StatusCode(409), format!("{error:#}")),
+        None => (StatusCode(400), format!("{error:#}")),
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +911,41 @@ mod tests {
             Some("http://v50671-kde.evil.example")
         ));
         assert!(!origin_matches(Some("v50671-kde"), None));
+    }
+
+    #[test]
+    fn only_the_host_itself_may_use_local_login() {
+        let own: Vec<IpAddr> = vec!["100.117.29.112".parse().expect("ip")];
+        assert!(client_is_host(None, &own));
+        assert!(client_is_host(Some("127.0.0.1"), &own));
+        assert!(client_is_host(Some("::1"), &own));
+        assert!(client_is_host(Some("100.117.29.112, 10.0.0.1"), &own));
+        assert!(!client_is_host(Some("100.64.0.7"), &own));
+        assert!(!client_is_host(Some("10.0.0.1, 127.0.0.1"), &own));
+        assert!(!client_is_host(Some("kaputt"), &own));
+    }
+
+    #[test]
+    fn second_login_is_refused_with_the_running_task_until_replaced() {
+        let store = Arc::new(TaskStore::default());
+        let (old_tx, old_rx) = mpsc::channel();
+        let running = register_task(&store, "Login mit Device Code", String::new());
+        store
+            .device_login_inputs
+            .lock()
+            .expect("inputs")
+            .insert(running.id, old_tx);
+        assert_eq!(running_login(&store), Some(running.id));
+        match claim_login_slot(&store, LoginMode::Device, false) {
+            Err(id) => assert_eq!(id, running.id),
+            Ok((task, _)) => panic!("second login started: {task:?}"),
+        }
+        assert!(old_rx.try_recv().is_err());
+        let (replacement, _input) =
+            claim_login_slot(&store, LoginMode::Local, true).expect("replacement");
+        assert_ne!(replacement.id, running.id);
+        assert_eq!(replacement.action, "Login (lokal)");
+        assert_eq!(old_rx.try_recv().expect("cancel"), None);
     }
 
     #[test]

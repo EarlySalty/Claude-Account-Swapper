@@ -157,7 +157,12 @@ async function api(path, body) {
   }
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Anfrage fehlgeschlagen (${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(data.error || `Anfrage fehlgeschlagen (${response.status}).`);
+    error.status = response.status;
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 
@@ -179,6 +184,11 @@ function switchProfile(name, skipCheck = false) {
 function createUsageBucket(label, bucket, ageSeconds, staleAfterSeconds) {
   const wrap = el("div", "usage-block");
   const heading = el("div", "usage-heading");
+  if (bucket?.unlimited) {
+    heading.append(el("span", "", label), el("strong", "", "Kein Limit"));
+    wrap.append(heading, el("small", "muted", "Kein 5-Stunden-Limit für dieses Abo"));
+    return wrap;
+  }
   heading.append(el("span", "", label), el("strong", "", percent(bucket?.utilization)));
   const track = el("div", "meter");
   const fill = el("span", "meter-fill");
@@ -417,7 +427,7 @@ function renderTasks() {
 }
 
 function deviceLoginTasks() {
-  const logins = (dashboard?.tasks || []).filter((item) => item.action === "Login mit Device Code");
+  const logins = (dashboard?.tasks || []).filter((item) => ["Login mit Device Code", "Login (lokal)"].includes(item.action));
   const latest = logins[logins.length - 1];
   return logins.filter((task) => task.status === "läuft" || task === latest);
 }
@@ -449,6 +459,18 @@ function updateDeviceLoginSection(section, task) {
   $(".login-code-form", section).hidden = !active || !safeUrl;
   $(".login-cancel", section).hidden = !active;
   if (!active) $(".login-code-submit", section).disabled = true;
+}
+
+function renderLoginModes() {
+  const local = document.querySelector('input[name="login-mode"][value="local"]');
+  if (!local) return;
+  const allowed = dashboard?.clientIsHost === true;
+  local.disabled = !allowed;
+  local.closest("label")?.classList.toggle("is-disabled", !allowed);
+  if (!allowed && local.checked) {
+    document.querySelector('input[name="login-mode"][value="device"]').checked = true;
+  }
+  updateLoginCommand();
 }
 
 function renderDeviceLogin() {
@@ -483,7 +505,7 @@ function render() {
   $("#active-heading").textContent = active;
   $("#active-email").textContent = dashboard?.activeEmail || "";
   $("#updated-at").textContent = `Stand ${new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`;
-  renderAccounts(); fillConfig(); renderService(); renderFlow(); renderSessions(); renderJobs(); renderTasks(); renderDeviceLogin(); renderStatus();
+  renderAccounts(); fillConfig(); renderService(); renderFlow(); renderSessions(); renderJobs(); renderTasks(); renderLoginModes(); renderDeviceLogin(); renderStatus();
 }
 
 async function loadDashboard() {
@@ -531,7 +553,7 @@ $("#save-form").addEventListener("submit", async (event) => {
 });
 
 function selectedLoginMode() {
-  return document.querySelector('input[name="login-mode"]:checked')?.value || "local";
+  return document.querySelector('input[name="login-mode"]:checked')?.value || "device";
 }
 
 function updateLoginCommand() {
@@ -540,9 +562,10 @@ function updateLoginCommand() {
   $("#login-command").textContent = validName(name) ? `claude-account login -- ${shellQuote(name)}` : "Profilname eingeben, um den Login-Befehl zu sehen";
   $("#login-command-row").hidden = mode !== "local";
   $("#login-start").textContent = mode === "device" ? "Device-Code-Login starten" : "Login starten";
+  const localBlocked = dashboard && dashboard.clientIsHost !== true;
   $("#login-mode-help").textContent = mode === "device"
-    ? "Claude Code erzeugt eine Login-URL, ohne auf diesem Rechner einen Browser zu öffnen. Öffne die URL, melde dich an und füge anschließend den Code oder die Rückgabe-URL hier ein."
-    : "Der offizielle Claude-Login wird auf diesem Rechner gestartet. Der Browser öffnet sich dort automatisch.";
+    ? `Claude Code erzeugt eine Login-URL, ohne auf diesem Rechner einen Browser zu öffnen. Öffne die URL, melde dich an und füge anschließend den Code oder die Rückgabe-URL hier ein.${localBlocked ? " Lokal geht nur direkt am Server." : ""}`
+    : "Der offizielle Claude-Login wird auf diesem Rechner gestartet. Die Login-URL erscheint zusätzlich hier, falls sich kein Browser öffnet.";
 }
 $("#login-name").addEventListener("input", updateLoginCommand);
 document.querySelectorAll('input[name="login-mode"]').forEach((input) => input.addEventListener("change", updateLoginCommand));
@@ -550,17 +573,20 @@ $("#login-start").addEventListener("click", async () => {
   const name = $("#login-name").value.trim();
   if (!validName(name)) return showNotice("Bitte einen gültigen Profilnamen eingeben. Schrägstriche, Steuerzeichen und Rand-Leerzeichen sind nicht erlaubt, maximal 64 UTF-8-Bytes.", true);
   const mode = selectedLoginMode();
-  if (mode === "device") {
-    try {
-      const data = await api("api/accounts/login", { name, mode });
-      showNotice("Device-Code-Login gestartet. Die URL erscheint hier.");
-      await loadDashboard();
-      return data;
-    } catch (error) { showNotice(error.message, true); }
-    return;
+  try {
+    await startLogin(name, mode, false);
+  } catch (error) {
+    if (error.status !== 409 || !error.data?.runningTaskId) return showNotice(error.message, true);
+    if (!window.confirm(`${error.message}\n\nDen laufenden Login abbrechen und für „${name}“ neu starten?`)) return showNotice(error.message, true);
+    try { await startLogin(name, mode, true); } catch (retry) { showNotice(retry.message, true); }
   }
-  run("api/accounts/login", { name, mode });
 });
+
+async function startLogin(name, mode, replace) {
+  await api("api/accounts/login", { name, mode, replace });
+  showNotice(replace ? "Der laufende Login wird abgebrochen, der neue startet gleich. Die URL erscheint hier." : "Login gestartet. Die URL erscheint hier.");
+  await loadDashboard();
+}
 $("#copy-login").addEventListener("click", async () => {
   const command = $("#login-command").textContent;
   if (!command.startsWith("claude-account login ")) return showNotice("Bitte zuerst einen gültigen Profilnamen eingeben.", true);

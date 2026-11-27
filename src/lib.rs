@@ -97,6 +97,27 @@ impl std::fmt::Display for SubscriptionInactive {
 
 impl std::error::Error for SubscriptionInactive {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    Device,
+    Local,
+}
+
+#[derive(Debug)]
+pub struct SwitcherBusy;
+
+impl std::fmt::Display for SwitcherBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Der Account-Switcher ist gerade belegt, meist durch einen laufenden Login. \
+             Beende oder ersetze den laufenden Login und versuche es dann erneut."
+        )
+    }
+}
+
+impl std::error::Error for SwitcherBusy {}
+
 #[derive(Debug)]
 struct UsageThrottled {
     remaining: u64,
@@ -453,11 +474,10 @@ impl App {
         }
     }
 
-    /// Starts Claude Code's browser login without opening a browser on the server. The web UI
-    /// receives the authorization URL and sends the pasted callback code back to the CLI prompt.
-    pub fn login_device(
+    pub fn login_piped(
         &self,
         name: &str,
+        mode: LoginMode,
         input: Receiver<Option<String>>,
         on_auth_url: impl Fn(String),
     ) -> Result<()> {
@@ -478,9 +498,12 @@ impl App {
         };
         let previous_state = self.load_state()?;
 
-        let mut child = Command::new(&self.paths.claude_bin)
-            .args(["auth", "login", "--claudeai"])
-            .env("BROWSER", "/bin/false")
+        let mut command = Command::new(&self.paths.claude_bin);
+        command.args(["auth", "login", "--claudeai"]);
+        if mode == LoginMode::Device {
+            command.env("BROWSER", "/bin/false");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -535,7 +558,7 @@ impl App {
                 let _ = child.kill();
                 let _ = child.wait();
                 self.restore_live(previous_credentials.as_deref(), &previous_state)?;
-                bail!("Der Device-Code-Login ist nach 15 Minuten abgelaufen");
+                bail!("Der Login ist nach 15 Minuten abgelaufen");
             }
 
             match input.recv_timeout(Duration::from_millis(200)) {
@@ -559,7 +582,7 @@ impl App {
                     let _ = child.kill();
                     let _ = child.wait();
                     self.restore_live(previous_credentials.as_deref(), &previous_state)?;
-                    bail!("Device-Code-Login wurde abgebrochen");
+                    bail!("Login wurde abgebrochen");
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -1380,7 +1403,6 @@ impl App {
             credential_fingerprint: Some(credential_fingerprint(&credentials)?),
             credentials_synced_at: Some(unix_timestamp()?),
             login_failed_at: None,
-            // Ein erneutes `save` sichert Tokens, es setzt keine Konfiguration zurueck.
             limits: existing.map(|existing| existing.limits).unwrap_or_default(),
         };
         let profile_dir = self.profile_dir(name);
@@ -1390,7 +1412,23 @@ impl App {
         self.write_state(&State {
             current: Some(name.to_owned()),
         })?;
+        self.forget_subscription_verdict(&profile)?;
         Ok(profile)
+    }
+
+    fn forget_subscription_verdict(&self, profile: &Profile) -> Result<()> {
+        let _gate_lock = self.lock_file("usage-gate")?;
+        let path = self.gate_path(profile)?;
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut gate = self.recover_gate(&path)?;
+        if gate.subscription.is_none() && gate.subscription_retry_at == 0 {
+            return Ok(());
+        }
+        gate.subscription = None;
+        gate.subscription_retry_at = 0;
+        atomic_write(&path, &serde_json::to_vec(&gate)?, 0o600)
     }
 
     fn sync_known_active_with_credentials(
@@ -1724,11 +1762,7 @@ impl App {
                             unix_timestamp()?.saturating_sub(cached.fetched_at)
                         );
                     }
-                    println!(
-                        "    5h:  {:>5.1}%  {}",
-                        usage.five_hour.utilization,
-                        describe_reset(usage.five_hour.resets_at)
-                    );
+                    println!("    5h:  {}", describe_five_hour(&usage.five_hour));
                     println!(
                         "    7d:  {:>5.1}%  {}",
                         usage.seven_day.utilization,
@@ -2161,9 +2195,9 @@ impl App {
             }
         };
         log_event(&format!(
-            "Auslastung {}: 5h {:.0}%, 7d {:.0}%{}{}",
+            "Auslastung {}: 5h {}, 7d {:.0}%{}{}",
             profile.name,
-            usage.five_hour.utilization,
+            five_hour_percent(&usage.five_hour),
             usage.seven_day.utilization,
             describe_stops(&profile.limits),
             match age {
@@ -2400,6 +2434,7 @@ impl App {
                         || account.org_id == profile.org_id) =>
             {
                 if let Some(value) = account.subscription {
+                    log_subscription_change(profile, gate.subscription.as_ref(), &value);
                     gate.subscription = Some(SubscriptionCheck { value, checked_at });
                 } else if gate
                     .subscription
@@ -2722,7 +2757,7 @@ impl App {
     }
 
     fn usage_credentials(&self, profile: &Profile) -> Result<(Vec<u8>, bool)> {
-        let _lock = self.lock()?;
+        let _lock = self.lock_within(USAGE_LOCK_WAIT.min(lock_wait()))?;
         let live = fs::read(&self.paths.credentials).ok();
         let snapshot = fs::read(self.profile_credentials(&profile.name)).ok();
         let name = profile.name.as_str();
@@ -4244,9 +4279,20 @@ impl App {
     }
 
     fn lock(&self) -> Result<File> {
-        let lock = self.open_lock_file(".lock")?;
-        FileExt::lock_exclusive(&lock).context("Account-Switcher ist bereits in Benutzung")?;
-        Ok(lock)
+        self.lock_within(lock_wait())
+    }
+
+    fn lock_within(&self, wait: Duration) -> Result<File> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(lock) = self.try_lock()? {
+                return Ok(lock);
+            }
+            if Instant::now() >= deadline {
+                return Err(SwitcherBusy.into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn lock_renewal(&self, name: &str) -> Result<File> {
@@ -4860,6 +4906,54 @@ fn describe_reset(resets_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
     }
 }
 
+fn log_subscription_change(
+    profile: &Profile,
+    previous: Option<&SubscriptionCheck>,
+    value: &usage::Subscription,
+) {
+    if previous.is_some_and(|check| check.value.active == value.active) {
+        return;
+    }
+    log_event(&format!(
+        "Abo von {}: {} ({})",
+        profile.name,
+        match value.active {
+            true => "aktiv",
+            false => "kein aktives Abo",
+        },
+        value.reason.as_deref().unwrap_or("ohne Angaben")
+    ));
+}
+
+const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(20);
+const USAGE_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+fn lock_wait() -> Duration {
+    env::var("CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_LOCK_WAIT)
+}
+
+fn describe_five_hour(bucket: &usage::Bucket) -> String {
+    match bucket.unlimited {
+        true => "Kein 5-Stunden-Limit".to_owned(),
+        false => format!(
+            "{:>5.1}%  {}",
+            bucket.utilization,
+            describe_reset(bucket.resets_at)
+        ),
+    }
+}
+
+fn five_hour_percent(bucket: &usage::Bucket) -> String {
+    match bucket.unlimited {
+        true => "ohne Limit".to_owned(),
+        false => format!("{:.0}%", bucket.utilization),
+    }
+}
+
 fn format_timestamp(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|value| {
@@ -5071,14 +5165,8 @@ mod tests {
         let mut gate = UsageGate {
             cached: Some(CachedUsage {
                 usage: Usage {
-                    five_hour: usage::Bucket {
-                        utilization: 0.0,
-                        resets_at: None,
-                    },
-                    seven_day: usage::Bucket {
-                        utilization: 11.0,
-                        resets_at: None,
-                    },
+                    five_hour: usage::Bucket::new(0.0, None),
+                    seven_day: usage::Bucket::new(11.0, None),
                 },
                 fetched_at: now - 1060 * 60,
             }),
@@ -5093,6 +5181,7 @@ mod tests {
             value: usage::Subscription {
                 active: false,
                 plan: None,
+                reason: None,
             },
             checked_at: now,
         });
@@ -5112,14 +5201,8 @@ mod tests {
         let cached = |at, reset| CachedUsage {
             fetched_at: at,
             usage: Usage {
-                five_hour: usage::Bucket {
-                    utilization: 1.0,
-                    resets_at: chrono::DateTime::from_timestamp(reset, 0),
-                },
-                seven_day: usage::Bucket {
-                    utilization: 1.0,
-                    resets_at: None,
-                },
+                five_hour: usage::Bucket::new(1.0, chrono::DateTime::from_timestamp(reset, 0)),
+                seven_day: usage::Bucket::new(1.0, None),
             },
         };
         assert!(
@@ -5166,14 +5249,8 @@ mod tests {
         let sample = |value, at| CachedUsage {
             fetched_at: at,
             usage: Usage {
-                five_hour: usage::Bucket {
-                    utilization: value,
-                    resets_at: reset,
-                },
-                seven_day: usage::Bucket {
-                    utilization: value / 2.0,
-                    resets_at: reset,
-                },
+                five_hour: usage::Bucket::new(value, reset),
+                seven_day: usage::Bucket::new(value / 2.0, reset),
             },
         };
         UsageGate {

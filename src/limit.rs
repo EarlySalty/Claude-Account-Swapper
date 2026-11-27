@@ -1024,9 +1024,9 @@ fn limit_reason(levels: &[Level]) -> String {
         .filter_map(|(_, candidate)| candidate.as_ref())
         .map(|candidate| {
             format!(
-                "{}: 5h {:.0}%, 7d {:.0}%",
+                "{}: 5h {}, 7d {:.0}%",
                 candidate.name,
-                candidate.usage.five_hour.utilization,
+                crate::five_hour_percent(&candidate.usage.five_hour),
                 candidate.usage.seven_day.utilization
             )
         })
@@ -2186,18 +2186,15 @@ mod tests {
             app.write_cached_usage(
                 &profile.name,
                 crate::usage::Usage {
-                    five_hour: crate::usage::Bucket {
-                        utilization: if profile.org_id.as_deref() == Some("org-a") {
+                    five_hour: crate::usage::Bucket::new(
+                        if profile.org_id.as_deref() == Some("org-a") {
                             75.0
                         } else {
                             99.0
                         },
-                        resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(2)),
-                    },
-                    seven_day: crate::usage::Bucket {
-                        utilization: 20.0,
-                        resets_at: None,
-                    },
+                        Some(chrono::Utc::now() + chrono::Duration::hours(2)),
+                    ),
+                    seven_day: crate::usage::Bucket::new(20.0, None),
                 },
                 now,
             );
@@ -2207,14 +2204,8 @@ mod tests {
             app.write_cached_usage(
                 "a-alias",
                 crate::usage::Usage {
-                    five_hour: crate::usage::Bucket {
-                        utilization,
-                        resets_at: reset,
-                    },
-                    seven_day: crate::usage::Bucket {
-                        utilization: 20.0,
-                        resets_at: None,
-                    },
+                    five_hour: crate::usage::Bucket::new(utilization, reset),
+                    seven_day: crate::usage::Bucket::new(20.0, None),
                 },
                 at,
             );
@@ -2953,10 +2944,7 @@ mod tests {
         seven_day: f64,
         resets_at: Option<DateTime<Utc>>,
     ) -> Option<Candidate> {
-        let bucket = |utilization, resets_at| crate::usage::Bucket {
-            utilization,
-            resets_at,
-        };
+        let bucket = crate::usage::Bucket::new;
         Some(Candidate {
             name: String::new(),
             usage: crate::usage::Usage {

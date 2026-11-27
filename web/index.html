@@ -61,10 +61,10 @@
             <div class="panel-heading"><div><p class="eyebrow">Weiteren Login hinzufügen</p><h3>Account anmelden</h3></div><span class="icon-chip">02</span></div>
             <fieldset class="login-mode-picker">
               <legend>Anmeldemethode</legend>
-              <label><input name="login-mode" type="radio" value="local" checked><span>Lokal<small>Öffnet den Login im Browser dieses Rechners.</small></span></label>
-              <label><input name="login-mode" type="radio" value="device"><span>Device Code<small>URL kopieren, im Browser anmelden und den Rückgabecode hier einfügen.</small></span></label>
+              <label><input name="login-mode" type="radio" value="local"><span>Lokal<small>Öffnet den Login im Browser dieses Rechners. Nur direkt am Server.</small></span></label>
+              <label><input name="login-mode" type="radio" value="device" checked><span>Device Code<small>URL kopieren, im Browser anmelden und den Rückgabecode hier einfügen.</small></span></label>
             </fieldset>
-            <p class="muted" id="login-mode-help">Der offizielle Claude-Login wird auf diesem Rechner gestartet. Der Browser öffnet sich dort automatisch.</p>
+            <p class="muted" id="login-mode-help">Claude Code erzeugt eine Login-URL, ohne auf diesem Rechner einen Browser zu öffnen. Öffne die URL, melde dich an und füge anschließend den Code oder die Rückgabe-URL hier ein.</p>
             <label for="login-name">Neuer Profilname</label>
             <div class="input-action"><input id="login-name" autocomplete="off" maxlength="64" placeholder="arbeit"><button class="button button-secondary" id="login-start" type="button">Login starten</button></div>
             <div class="command-row" id="login-command-row"><code id="login-command">Profilname eingeben, um den Login-Befehl zu sehen</code><button class="text-button" id="copy-login" type="button">Befehl kopieren</button></div>

@@ -248,6 +248,11 @@ pub fn window_readiness(
     if let Some(blocked) = blocking_limit(usage, threshold) {
         return blocked;
     }
+    if usage.five_hour.unlimited {
+        return rerun_block(last_run_at, now).unwrap_or_else(|| {
+            Readiness::Due("kein 5-Stunden-Limit, nur das Wochenfenster zählt".to_owned())
+        });
+    }
     if usage.five_hour.resets_at.is_some() && usage.five_hour.resets_at == last_window {
         return Readiness::Waiting(format!(
             "dieses Fenster ist schon bedient ({})",
@@ -292,6 +297,11 @@ pub fn ping_readiness_within(
 ) -> Readiness {
     if let Some(blocked) = blocking_limits(usage, five_hour, seven_day) {
         return blocked;
+    }
+    if usage.five_hour.unlimited {
+        return Readiness::Waiting(
+            "kein 5-Stunden-Limit, es gibt kein Fenster zu eröffnen".to_owned(),
+        );
     }
     if let Some(resets_at) = usage.five_hour.resets_at {
         return Readiness::Waiting(format!(
@@ -392,29 +402,37 @@ mod tests {
     /// Ein laufendes Fenster: etwas verbraucht, Reset datiert.
     fn laufendes_fenster() -> Usage {
         Usage {
-            five_hour: Bucket {
-                utilization: 20.0,
-                resets_at: Some(at("2026-08-04T18:00:00Z")),
-            },
-            seven_day: Bucket {
-                utilization: 30.0,
-                resets_at: Some(at("2026-08-09T02:00:00Z")),
-            },
+            five_hour: Bucket::new(20.0, Some(at("2026-08-04T18:00:00Z"))),
+            seven_day: Bucket::new(30.0, Some(at("2026-08-09T02:00:00Z"))),
         }
     }
 
     /// Direkt nach dem Reset: nichts verbraucht, kein Reset-Zeitpunkt.
     fn ungenutztes_fenster() -> Usage {
         Usage {
-            five_hour: Bucket {
-                utilization: 0.0,
-                resets_at: None,
-            },
-            seven_day: Bucket {
-                utilization: 30.0,
-                resets_at: Some(at("2026-08-09T02:00:00Z")),
-            },
+            five_hour: Bucket::new(0.0, None),
+            seven_day: Bucket::new(30.0, Some(at("2026-08-09T02:00:00Z"))),
         }
+    }
+
+    #[test]
+    fn account_without_five_hour_window_never_pings_and_runs_jobs_by_rerun_gap() {
+        let usage = Usage {
+            five_hour: Bucket::unlimited(),
+            seven_day: Bucket::new(30.0, Some(at("2026-08-09T02:00:00Z"))),
+        };
+        let ping = ping_readiness(&usage, 98.0, None, 10_000);
+        assert!(!ping.is_due(), "{ping:?}");
+        assert!(ping.reason().contains("kein 5-Stunden-Limit"), "{ping:?}");
+        let due = window_readiness(&usage, 98.0, None, None, 10_000);
+        assert!(due.is_due(), "{due:?}");
+        let gap = window_readiness(&usage, 98.0, None, Some(9_990), 10_000);
+        assert!(!gap.is_due(), "{gap:?}");
+        let full = Usage {
+            five_hour: Bucket::unlimited(),
+            seven_day: Bucket::new(99.0, Some(at("2026-08-09T02:00:00Z"))),
+        };
+        assert!(!window_readiness(&full, 98.0, None, None, 10_000).is_due());
     }
 
     fn job_im_laufenden_fenster() -> Job {
@@ -451,10 +469,7 @@ mod tests {
     fn eine_aufgabe_laeuft_im_selben_fenster_kein_zweites_mal() {
         let mut job = job_im_laufenden_fenster();
         let neues_fenster = Usage {
-            five_hour: Bucket {
-                utilization: 12.0,
-                resets_at: Some(at("2026-08-04T23:00:00Z")),
-            },
+            five_hour: Bucket::new(12.0, Some(at("2026-08-04T23:00:00Z"))),
             ..laufendes_fenster()
         };
         job.last_window = neues_fenster.five_hour.resets_at;
@@ -497,10 +512,7 @@ mod tests {
     fn ein_volles_wochenfenster_haelt_die_aufgabe_zurueck() {
         let job = job_im_laufenden_fenster();
         let usage = Usage {
-            seven_day: Bucket {
-                utilization: 99.0,
-                resets_at: Some(at("2026-08-09T02:00:00Z")),
-            },
+            seven_day: Bucket::new(99.0, Some(at("2026-08-09T02:00:00Z"))),
             ..ungenutztes_fenster()
         };
         let verdict = readiness(&job, &usage, 98.0, 2_000);
@@ -512,10 +524,7 @@ mod tests {
     fn ein_volles_fuenfstundenfenster_haelt_die_aufgabe_zurueck() {
         let job = job_im_laufenden_fenster();
         let usage = Usage {
-            five_hour: Bucket {
-                utilization: 99.0,
-                resets_at: Some(at("2026-08-04T22:00:00Z")),
-            },
+            five_hour: Bucket::new(99.0, Some(at("2026-08-04T22:00:00Z"))),
             ..laufendes_fenster()
         };
         let verdict = readiness(&job, &usage, 98.0, 2_000);
@@ -640,14 +649,8 @@ mod tests {
     #[test]
     fn ein_volles_limit_haelt_auch_den_ping_zurueck() {
         let usage = Usage {
-            five_hour: Bucket {
-                utilization: 0.0,
-                resets_at: None,
-            },
-            seven_day: Bucket {
-                utilization: 99.0,
-                resets_at: Some(at("2026-08-09T02:00:00Z")),
-            },
+            five_hour: Bucket::new(0.0, None),
+            seven_day: Bucket::new(99.0, Some(at("2026-08-09T02:00:00Z"))),
         };
         let verdict = ping_readiness(&usage, 98.0, None, 9_000);
         assert!(!verdict.is_due(), "{verdict:?}");
@@ -669,14 +672,8 @@ mod tests {
         let data = br#"{"id":"0001","title":"pending","art":"prompt","text":"run","cwd":"/tmp","created_at":10,"pending_confirmation":{"account":"quota","completed_at":1000}}"#;
         let job = parse_job(data, "0001").expect("job");
         let usage = Usage {
-            five_hour: Bucket {
-                utilization: 0.0,
-                resets_at: None,
-            },
-            seven_day: Bucket {
-                utilization: 10.0,
-                resets_at: None,
-            },
+            five_hour: Bucket::new(0.0, None),
+            seven_day: Bucket::new(10.0, None),
         };
         assert!(!readiness(&job, &usage, 98.0, 1001).is_due());
         assert!(readiness(&job, &usage, 98.0, 1000 + crate::QUOTA_WINDOW_SECONDS).is_due());
