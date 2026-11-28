@@ -1,8 +1,8 @@
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::process::Command;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -13,6 +13,8 @@ const REQUEST_TIMEOUT_SECONDS: u64 = 15;
 const RPC_TIMEOUT_SECONDS: u64 = 30;
 const PROTOCOL_VERSION: &str = "2";
 const BUSY_STATUSES: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
+const TOKEN_RENEW_AFTER: Duration = Duration::from_secs(25 * 24 * 60 * 60);
+const FAILURE_TAIL_CHARS: usize = 400;
 
 pub struct Client {
     base: String,
@@ -125,6 +127,7 @@ impl Client {
 
     fn authorized(&self, request: impl Fn(&str) -> Result<(u16, String)>) -> Result<String> {
         let token = match self.read_token() {
+            Some(token) if self.token_is_stale() => self.issue_token().unwrap_or(token),
             Some(token) => token,
             None => self.issue_token()?,
         };
@@ -147,8 +150,17 @@ impl Client {
         (!token.is_empty()).then(|| token.to_owned())
     }
 
+    fn token_is_stale(&self) -> bool {
+        std::fs::metadata(&self.token_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= TOKEN_RENEW_AFTER)
+    }
+
     fn issue_token(&self) -> Result<String> {
-        let output = Command::new(&self.t3_bin)
+        let t3_bin = server_binary(Path::new("/proc")).unwrap_or_else(|| self.t3_bin.clone());
+        let output = Command::new(&t3_bin)
             .args([
                 "auth",
                 "session",
@@ -164,9 +176,14 @@ impl Client {
                 "--token-only",
             ])
             .output()
-            .with_context(|| format!("{} nicht startbar", self.t3_bin.display()))?;
+            .with_context(|| format!("{} nicht startbar", t3_bin.display()))?;
         if !output.status.success() {
-            bail!("T3-Zugang konnte nicht erneuert werden ({})", output.status);
+            bail!(
+                "T3-Zugang konnte nicht erneuert werden ({}, {}): {}",
+                t3_bin.display(),
+                output.status,
+                failure_tail(&output)
+            );
         }
         let token = String::from_utf8(output.stdout)
             .context("T3-Zugang ist kein Text")?
@@ -175,6 +192,47 @@ impl Client {
         anyhow::ensure!(!token.is_empty(), "T3 lieferte keinen Zugang");
         crate::atomic_write(&self.token_path, token.as_bytes(), 0o600)?;
         Ok(token)
+    }
+}
+
+pub fn server_binary(proc_root: &Path) -> Option<PathBuf> {
+    let mut pids: Vec<u32> = std::fs::read_dir(proc_root)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    pids.sort_unstable();
+    pids.into_iter()
+        .find_map(|pid| serve_binary(&proc_root.join(pid.to_string())))
+}
+
+fn serve_binary(process: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read(process.join("cmdline")).ok()?;
+    let mut args = raw
+        .split(|byte| *byte == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned());
+    let program = PathBuf::from(args.next()?);
+    if args.next().as_deref() != Some("serve") || program.file_name()? != "t3" {
+        return None;
+    }
+    if program.is_absolute() {
+        return Some(program);
+    }
+    std::fs::read_link(process.join("exe")).ok()
+}
+
+fn failure_tail(output: &Output) -> String {
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+    let skip = flat.chars().count().saturating_sub(FAILURE_TAIL_CHARS);
+    let tail: String = flat.chars().skip(skip).collect();
+    if tail.is_empty() {
+        "keine Ausgabe".to_owned()
+    } else {
+        tail
     }
 }
 
@@ -413,6 +471,39 @@ pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_binary_follows_the_running_t3_serve_process() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |pid: &str, args: &[&str]| {
+            let dir = root.path().join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cmdline"), args.join("\0") + "\0").unwrap();
+        };
+        write("self", &["/bin/bash"]);
+        write("12", &["/home/u/.local/bin/t3", "auth", "session", "issue"]);
+        write("40", &["/usr/bin/node", "/x/t3", "serve"]);
+        write("77", &["/home/u/.t3/runtime/versions/0.1.7/t3", "serve"]);
+        assert_eq!(
+            super::server_binary(root.path()),
+            Some(PathBuf::from("/home/u/.t3/runtime/versions/0.1.7/t3"))
+        );
+    }
+
+    #[test]
+    fn server_binary_resolves_relative_argv0_through_exe() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("9");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmdline"), "t3\0serve\0").unwrap();
+        std::os::unix::fs::symlink("/opt/t3/versions/0.2.0/t3", dir.join("exe")).unwrap();
+        assert_eq!(
+            super::server_binary(root.path()),
+            Some(PathBuf::from("/opt/t3/versions/0.2.0/t3"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(super::server_binary(root.path()), None);
+    }
+
     #[test]
     fn continuation_dispatches_into_the_existing_t3_chat() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
