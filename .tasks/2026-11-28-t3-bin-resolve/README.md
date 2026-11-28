@@ -7,9 +7,13 @@
 - Other places: `t3::Client::issue_token` is the only T3 CLI call in this repo (idle, limit and subagent compaction all go through `t3_client`).
 
 ## Fix
-- `t3::server_binary` scans /proc for `<..>/t3 serve` (argv0, else /proc/<pid>/exe) and is resolved at every renewal; ~/.local/bin/t3 is only the fallback.
+- `t3::server_binary` scans /proc for processes of the current uid with argv1 `serve` whose /proc/<pid>/exe is named `t3` (argv0 is never trusted) and is resolved at every renewal; ~/.local/bin/t3 is only the fallback.
 - Renewal failure names binary, exit status and the last 400 chars of CLI output (only on failure, success stdout is the token).
-- Tokens older than 25 days renew proactively; on failure the still valid token is used.
+- Tokens older than TTL minus 5 days renew proactively; a failure is logged and the still valid token is used.
+- Every failed renewal is recorded in `t3-bearer.failed` and not retried for 10 minutes, so the expired path logs one identical message instead of spawning the CLI each tick.
+
+## Gate round 1 (BLOCK)
+- Forgeable argv0 from any user's process; early renewal swallowed its error; missing Ursache block. Fixed in the follow-up commit.
 
 ## Proof
 - Unit tests for the resolver against a fake proc dir.

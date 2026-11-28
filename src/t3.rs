@@ -1,5 +1,6 @@
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
@@ -13,14 +14,32 @@ const REQUEST_TIMEOUT_SECONDS: u64 = 15;
 const RPC_TIMEOUT_SECONDS: u64 = 30;
 const PROTOCOL_VERSION: &str = "2";
 const BUSY_STATUSES: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
-const TOKEN_RENEW_AFTER: Duration = Duration::from_secs(25 * 24 * 60 * 60);
+const DAY_SECONDS: u64 = 24 * 60 * 60;
+const TOKEN_TTL_DAYS: u64 = 30;
+const RENEW_MARGIN_DAYS: u64 = 5;
+const RENEW_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 const FAILURE_TAIL_CHARS: usize = 400;
 
 pub struct Client {
     base: String,
     token_path: PathBuf,
     t3_bin: PathBuf,
+    proc_root: PathBuf,
     agent: ureq::Agent,
+}
+
+enum RenewalFailure {
+    Fresh(anyhow::Error),
+    Recent(String),
+}
+
+impl RenewalFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Fresh(error) => error,
+            Self::Recent(message) => anyhow!(message),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +94,7 @@ impl Client {
             base: base.trim_end_matches('/').to_owned(),
             token_path,
             t3_bin,
+            proc_root: PathBuf::from("/proc"),
             agent,
         }
     }
@@ -127,7 +147,7 @@ impl Client {
 
     fn authorized(&self, request: impl Fn(&str) -> Result<(u16, String)>) -> Result<String> {
         let token = match self.read_token() {
-            Some(token) if self.token_is_stale() => self.issue_token().unwrap_or(token),
+            Some(token) if self.token_is_stale() => self.renew_early(token),
             Some(token) => token,
             None => self.issue_token()?,
         };
@@ -151,22 +171,60 @@ impl Client {
     }
 
     fn token_is_stale(&self) -> bool {
-        std::fs::metadata(&self.token_path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age >= TOKEN_RENEW_AFTER)
+        file_age(&self.token_path)
+            .is_some_and(|age| age.as_secs() >= (TOKEN_TTL_DAYS - RENEW_MARGIN_DAYS) * DAY_SECONDS)
+    }
+
+    fn renew_early(&self, token: String) -> String {
+        match self.renew() {
+            Ok(fresh) => fresh,
+            Err(RenewalFailure::Fresh(error)) => {
+                crate::log_problem(&format!(
+                    "Vorzeitige T3-Erneuerung fehlgeschlagen, bisheriger Zugang gilt bis zum Ablauf: {error:#}"
+                ));
+                token
+            }
+            Err(RenewalFailure::Recent(_)) => token,
+        }
     }
 
     fn issue_token(&self) -> Result<String> {
-        let t3_bin = server_binary(Path::new("/proc")).unwrap_or_else(|| self.t3_bin.clone());
+        self.renew().map_err(RenewalFailure::into_error)
+    }
+
+    fn renew(&self) -> Result<String, RenewalFailure> {
+        let marker = self.failure_marker();
+        if let Some(message) = recent_failure(&marker) {
+            return Err(RenewalFailure::Recent(message));
+        }
+        match self.run_issue() {
+            Ok(token) => {
+                let _ = std::fs::remove_file(&marker);
+                Ok(token)
+            }
+            Err(error) => {
+                let _ = crate::atomic_write(&marker, format!("{error:#}").as_bytes(), 0o600);
+                Err(RenewalFailure::Fresh(error))
+            }
+        }
+    }
+
+    fn failure_marker(&self) -> PathBuf {
+        let mut name = self.token_path.clone().into_os_string();
+        name.push(".failed");
+        PathBuf::from(name)
+    }
+
+    fn run_issue(&self) -> Result<String> {
+        let t3_bin = server_binary(&self.proc_root).unwrap_or_else(|| self.t3_bin.clone());
+        let ttl = format!("{TOKEN_TTL_DAYS}d");
         let output = Command::new(&t3_bin)
             .args([
                 "auth",
                 "session",
                 "issue",
                 "--ttl",
-                "30d",
+                ttl.as_str(),
                 "--label",
                 "claude-account-limit-compact",
                 "--scope",
@@ -195,29 +253,39 @@ impl Client {
     }
 }
 
+fn file_age(path: &Path) -> Option<Duration> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    SystemTime::now().duration_since(modified).ok()
+}
+
+fn recent_failure(marker: &Path) -> Option<String> {
+    if file_age(marker)? >= RENEW_RETRY_AFTER {
+        return None;
+    }
+    std::fs::read_to_string(marker).ok()
+}
+
 pub fn server_binary(proc_root: &Path) -> Option<PathBuf> {
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
     let mut pids: Vec<u32> = std::fs::read_dir(proc_root)
         .ok()?
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
         .collect();
     pids.sort_unstable();
     pids.into_iter()
-        .find_map(|pid| serve_binary(&proc_root.join(pid.to_string())))
+        .find_map(|pid| serve_binary(&proc_root.join(pid.to_string()), uid))
 }
 
-fn serve_binary(process: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read(process.join("cmdline")).ok()?;
-    let mut args = raw
-        .split(|byte| *byte == 0)
-        .map(|part| String::from_utf8_lossy(part).into_owned());
-    let program = PathBuf::from(args.next()?);
-    if args.next().as_deref() != Some("serve") || program.file_name()? != "t3" {
+fn serve_binary(process: &Path, uid: u32) -> Option<PathBuf> {
+    if std::fs::metadata(process).ok()?.uid() != uid {
         return None;
     }
-    if program.is_absolute() {
-        return Some(program);
+    let raw = std::fs::read(process.join("cmdline")).ok()?;
+    if raw.split(|byte| *byte == 0).nth(1) != Some(b"serve".as_slice()) {
+        return None;
     }
-    std::fs::read_link(process.join("exe")).ok()
+    let exe = std::fs::read_link(process.join("exe")).ok()?;
+    (exe.is_absolute() && exe.file_name()? == "t3").then_some(exe)
 }
 
 fn failure_tail(output: &Output) -> String {
@@ -471,37 +539,146 @@ pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn server_binary_follows_the_running_t3_serve_process() {
-        let root = tempfile::tempdir().unwrap();
-        let write = |pid: &str, args: &[&str]| {
-            let dir = root.path().join(pid);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("cmdline"), args.join("\0") + "\0").unwrap();
-        };
-        write("self", &["/bin/bash"]);
-        write("12", &["/home/u/.local/bin/t3", "auth", "session", "issue"]);
-        write("40", &["/usr/bin/node", "/x/t3", "serve"]);
-        write("77", &["/home/u/.t3/runtime/versions/0.1.7/t3", "serve"]);
-        assert_eq!(
-            super::server_binary(root.path()),
-            Some(PathBuf::from("/home/u/.t3/runtime/versions/0.1.7/t3"))
-        );
+    fn fake_process(root: &Path, pid: &str, args: &[&str], exe: &str) {
+        let dir = root.join(pid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmdline"), args.join("\0") + "\0").unwrap();
+        std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+    }
+
+    fn own_uid() -> u32 {
+        std::fs::metadata("/proc/self").unwrap().uid()
     }
 
     #[test]
-    fn server_binary_resolves_relative_argv0_through_exe() {
+    fn server_binary_follows_the_exe_of_the_running_t3_serve_process() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("9");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("cmdline"), "t3\0serve\0").unwrap();
-        std::os::unix::fs::symlink("/opt/t3/versions/0.2.0/t3", dir.join("exe")).unwrap();
+        let npm_cli = "/home/u/.local/bin/t3";
+        fake_process(root.path(), "12", &[npm_cli, "auth", "session"], npm_cli);
+        fake_process(
+            root.path(),
+            "40",
+            &["/usr/bin/node", "serve"],
+            "/usr/bin/node",
+        );
+        fake_process(root.path(), "55", &["/tmp/x/t3", "serve"], "/usr/bin/sleep");
+        fake_process(root.path(), "60", &["t3", "serve"], "/home/u/t3 (deleted)");
+        let server = "/home/u/.t3/runtime/versions/0.1.7/t3";
+        fake_process(root.path(), "77", &["t3", "serve"], server);
         assert_eq!(
             super::server_binary(root.path()),
-            Some(PathBuf::from("/opt/t3/versions/0.2.0/t3"))
+            Some(PathBuf::from(server))
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(root.path().join("77")).unwrap();
         assert_eq!(super::server_binary(root.path()), None);
+    }
+
+    #[test]
+    fn serve_binary_ignores_processes_of_other_users() {
+        let root = tempfile::tempdir().unwrap();
+        let server = "/home/u/.t3/runtime/versions/0.1.7/t3";
+        fake_process(root.path(), "77", &[server, "serve"], server);
+        let process = root.path().join("77");
+        assert_eq!(
+            super::serve_binary(&process, own_uid()),
+            Some(PathBuf::from(server))
+        );
+        assert_eq!(
+            super::serve_binary(&process, own_uid().wrapping_add(1)),
+            None
+        );
+    }
+
+    struct Renewal {
+        _dir: tempfile::TempDir,
+        client: Client,
+        token: PathBuf,
+        calls: PathBuf,
+    }
+
+    fn renewal(script_body: &str) -> Renewal {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let script = dir.path().join("t3");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\n{script_body}\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let proc_root = dir.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let token = dir.path().join("t3-bearer");
+        let mut client = Client::new("http://127.0.0.1:1", token.clone(), script);
+        client.proc_root = proc_root;
+        Renewal {
+            _dir: dir,
+            client,
+            token,
+            calls,
+        }
+    }
+
+    fn call_count(renewal: &Renewal) -> usize {
+        std::fs::read_to_string(&renewal.calls)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn age_file(path: &Path, age: Duration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    const REFUSING_CLI: &str = "echo 'ServerOwnsDatabaseError: database is owned'; exit 1";
+
+    #[test]
+    fn failed_renewal_names_binary_and_cli_output_and_backs_off() {
+        let renewal = renewal(REFUSING_CLI);
+        let first = format!("{:#}", renewal.client.issue_token().unwrap_err());
+        assert!(first.contains("ServerOwnsDatabaseError"), "{first}");
+        assert!(
+            first.contains(&renewal.client.t3_bin.display().to_string()),
+            "{first}"
+        );
+        let second = format!("{:#}", renewal.client.issue_token().unwrap_err());
+        assert_eq!(first, second);
+        assert_eq!(call_count(&renewal), 1);
+        age_file(&renewal.client.failure_marker(), RENEW_RETRY_AFTER);
+        assert!(renewal.client.issue_token().is_err());
+        assert_eq!(call_count(&renewal), 2);
+    }
+
+    #[test]
+    fn stale_token_renews_early_and_keeps_old_token_on_failure() {
+        let renewal = renewal(REFUSING_CLI);
+        std::fs::write(&renewal.token, "old").unwrap();
+        assert!(!renewal.client.token_is_stale());
+        age_file(&renewal.token, Duration::from_secs(26 * DAY_SECONDS));
+        assert!(renewal.client.token_is_stale());
+        assert_eq!(renewal.client.renew_early("old".to_owned()), "old");
+        assert_eq!(renewal.client.renew_early("old".to_owned()), "old");
+        assert_eq!(call_count(&renewal), 1);
+    }
+
+    #[test]
+    fn successful_renewal_writes_token_and_clears_failure_marker() {
+        let renewal = renewal("echo fresh-token");
+        std::fs::write(renewal.client.failure_marker(), "old failure").unwrap();
+        age_file(&renewal.client.failure_marker(), RENEW_RETRY_AFTER);
+        std::fs::write(&renewal.token, "old").unwrap();
+        age_file(&renewal.token, Duration::from_secs(26 * DAY_SECONDS));
+        assert_eq!(renewal.client.renew_early("old".to_owned()), "fresh-token");
+        assert_eq!(
+            std::fs::read_to_string(&renewal.token).unwrap(),
+            "fresh-token"
+        );
+        assert!(!renewal.client.failure_marker().exists());
+        assert!(!renewal.client.token_is_stale());
     }
 
     #[test]
