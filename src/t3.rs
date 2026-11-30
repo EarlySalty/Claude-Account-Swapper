@@ -495,10 +495,10 @@ fn native_session_id(thread: &Value) -> Option<Result<String>> {
     }
 }
 
-fn is_compact_command(item: &Value) -> bool {
+fn own_dispatch(item: &Value) -> bool {
     item.get("text")
         .and_then(Value::as_str)
-        .is_some_and(|text| text.trim() == "/compact")
+        .is_some_and(crate::limit::is_own_dispatch)
 }
 
 pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
@@ -524,8 +524,7 @@ pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
     let last_foreign_message_at = items
         .iter()
         .filter(|item| of_type(item, "user_message"))
-        .filter(|item| item.get("createdBy").and_then(Value::as_str) != Some("system"))
-        .filter(|item| !is_compact_command(item))
+        .filter(|item| !own_dispatch(item))
         .filter_map(|item| timestamp(item, "startedAt"))
         .max();
     let message_ids = items
@@ -750,7 +749,8 @@ mod tests {
                 { "ordinal": 2000003, "type": "checkpoint" },
                 { "ordinal": 1000001, "type": "user_message", "createdBy": "user",
                   "startedAt": "2026-10-27T21:10:00Z" },
-                { "ordinal": 2000001, "type": "user_message", "createdBy": "system",
+                { "ordinal": 2000001, "type": "user_message", "createdBy": "user",
+                  "creationSource": "server", "text": "[claude-account] An account has quota again.",
                   "messageId": "m-1", "startedAt": "2026-10-27T21:18:00Z" },
                 { "ordinal": 2000002, "type": "compaction", "startedAt": "2026-10-27T21:18:10Z" },
                 { "ordinal": 3000001, "type": "user_message", "createdBy": "user",

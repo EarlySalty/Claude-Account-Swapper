@@ -22,6 +22,7 @@ const LOCK_FILE: &str = ".limit-compact.lock";
 const TICK_LOCK_FILE: &str = ".limit-tick.lock";
 const TOKEN_FILE: &str = "t3-bearer";
 const COMPACT_COMMAND: &str = "/compact";
+pub(crate) const RESUME_MARKER: &str = "[claude-account]";
 const RESUME_JOB_TITLE: &str = "Nach der Limit-Pause fortsetzen";
 const MAPPING_SLACK_SECONDS: i64 = 10 * 60;
 const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
@@ -110,7 +111,7 @@ pub fn resume_message(parked: &Parked, todo: Option<&Path>) -> String {
         (None, None) => "Read the TODO.md you wrote under .tasks/ first".to_owned(),
     };
     format!(
-        "[claude-account] An account has quota again. You stopped earlier because no account \
+        "{RESUME_MARKER} An account has quota again. You stopped earlier because no account \
          had quota left. {pointer} and continue the task from there. Compacted sub-agent \
          threads may be resumed: their context is only the short summary, so that send is a \
          few uncached tokens and the cold-resume gate allows it. Do not resume a sub-agent \
@@ -187,12 +188,19 @@ fn prompt_text(value: &Value) -> Option<String> {
             .join("\n"),
         _ => return None,
     };
-    (!text.is_empty() && !local_compact_echo(&text)).then_some(text)
+    (!text.is_empty() && !is_compact_command(&text) && !text.starts_with("<local-command-stdout>"))
+        .then_some(text)
 }
 
-fn local_compact_echo(text: &str) -> bool {
-    text.starts_with("<command-name>/compact</command-name>")
-        || text.starts_with("<local-command-stdout>")
+fn is_compact_command(text: &str) -> bool {
+    let text = text.trim();
+    text == "/compact"
+        || text.starts_with("/compact ")
+        || text.starts_with("<command-name>/compact</command-name>")
+}
+
+pub(crate) fn is_own_dispatch(text: &str) -> bool {
+    is_compact_command(text) || text.trim_start().starts_with(RESUME_MARKER)
 }
 
 fn timed_entries(text: &str) -> impl Iterator<Item = (u64, Value)> + '_ {
@@ -3442,6 +3450,20 @@ mod tests {
             None
         ));
         assert!(!check(&[before, huge].join("\n"), None));
+    }
+
+    #[test]
+    fn own_dispatches_are_recognised_by_their_text() {
+        let parked = Parked::default();
+        assert!(is_own_dispatch(&resume_message(&parked, None)));
+        assert!(is_own_dispatch("/compact"));
+        assert!(is_own_dispatch(" /compact focus on tests "));
+        assert!(is_own_dispatch(
+            "<command-name>/compact</command-name>\n<command-message>compact</command-message>"
+        ));
+        assert!(!is_own_dispatch("/compacted"));
+        assert!(!is_own_dispatch("Resume"));
+        assert!(!is_own_dispatch("please run /compact later"));
     }
 
     #[test]
