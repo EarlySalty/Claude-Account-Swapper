@@ -495,6 +495,12 @@ fn native_session_id(thread: &Value) -> Option<Result<String>> {
     }
 }
 
+fn is_compact_command(item: &Value) -> bool {
+    item.get("text")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.trim() == "/compact")
+}
+
 pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
     let native_session_ids = required_array(value, "providerThreads")?
         .iter()
@@ -519,6 +525,7 @@ pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
         .iter()
         .filter(|item| of_type(item, "user_message"))
         .filter(|item| item.get("createdBy").and_then(Value::as_str) != Some("system"))
+        .filter(|item| !is_compact_command(item))
         .filter_map(|item| timestamp(item, "startedAt"))
         .max();
     let message_ids = items
@@ -745,7 +752,11 @@ mod tests {
                   "startedAt": "2026-10-27T21:10:00Z" },
                 { "ordinal": 2000001, "type": "user_message", "createdBy": "system",
                   "messageId": "m-1", "startedAt": "2026-10-27T21:18:00Z" },
-                { "ordinal": 2000002, "type": "compaction", "startedAt": "2026-10-27T21:18:10Z" }
+                { "ordinal": 2000002, "type": "compaction", "startedAt": "2026-10-27T21:18:10Z" },
+                { "ordinal": 3000001, "type": "user_message", "createdBy": "user",
+                  "creationSource": "server", "text": "/compact",
+                  "messageId": "m-2", "startedAt": "2026-10-27T21:30:00Z" },
+                { "ordinal": 3000002, "type": "compaction", "startedAt": "2026-10-27T21:30:10Z" }
             ]
         });
         let Ok(detail) = parse_projection(&value) else {
@@ -755,7 +766,7 @@ mod tests {
         assert_eq!(detail.used_tokens, Some(12351));
         assert!(detail.last_item_is_compaction);
         assert!(detail.last_compaction_at.is_some());
-        assert_eq!(detail.message_ids, vec!["m-1".to_owned()]);
+        assert_eq!(detail.message_ids, vec!["m-1".to_owned(), "m-2".to_owned()]);
         assert_eq!(
             detail.last_foreign_message_at.map(|time| time.to_rfc3339()),
             Some("2026-10-27T21:10:00+00:00".to_owned())

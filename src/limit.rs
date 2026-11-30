@@ -187,7 +187,12 @@ fn prompt_text(value: &Value) -> Option<String> {
             .join("\n"),
         _ => return None,
     };
-    (!text.is_empty()).then_some(text)
+    (!text.is_empty() && !local_compact_echo(&text)).then_some(text)
+}
+
+fn local_compact_echo(text: &str) -> bool {
+    text.starts_with("<command-name>/compact</command-name>")
+        || text.starts_with("<local-command-stdout>")
 }
 
 fn timed_entries(text: &str) -> impl Iterator<Item = (u64, Value)> + '_ {
@@ -3390,7 +3395,15 @@ mod tests {
             "2026-10-27T10:22:00Z",
             json!({ "isCompactSummary": true, "message": { "content": "summary" } }),
         );
-        let noise = [before.clone(), tool, meta, summary].join("\n");
+        let compact = line(
+            "2026-10-27T10:23:00Z",
+            json!({ "message": { "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>" } }),
+        );
+        let compacted = line(
+            "2026-10-27T10:23:30Z",
+            json!({ "message": { "content": "<local-command-stdout>Compacted </local-command-stdout>" } }),
+        );
+        let noise = [before.clone(), tool, meta, summary, compact, compacted].join("\n");
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("t.jsonl");
         let check = |body: &str, ignore: Option<&str>| {
