@@ -188,7 +188,7 @@ fn prompt_text(value: &Value) -> Option<String> {
             .join("\n"),
         _ => return None,
     };
-    (!text.is_empty() && !is_compact_command(&text) && !text.starts_with("<local-command-stdout>"))
+    (!text.is_empty() && !is_own_dispatch(&text) && !text.starts_with("<local-command-stdout>"))
         .then_some(text)
 }
 
@@ -3411,7 +3411,20 @@ mod tests {
             "2026-10-27T10:23:30Z",
             json!({ "message": { "content": "<local-command-stdout>Compacted </local-command-stdout>" } }),
         );
-        let noise = [before.clone(), tool, meta, summary, compact, compacted].join("\n");
+        let resumed = line(
+            "2026-10-27T10:24:00Z",
+            json!({ "message": { "content": resume_message(&Parked::default(), None) } }),
+        );
+        let noise = [
+            before.clone(),
+            tool,
+            meta,
+            summary,
+            compact,
+            compacted,
+            resumed,
+        ]
+        .join("\n");
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("t.jsonl");
         let check = |body: &str, ignore: Option<&str>| {
