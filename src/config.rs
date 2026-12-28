@@ -150,12 +150,12 @@ impl Config {
         );
         let limit = &self.limit_compact;
         anyhow::ensure!(
-            limit.idle_compact_minutes == 0 || limit.idle_compact_minutes < limit.cache_ttl_minutes,
+            limit.idle_compact_minutes < limit.cache_ttl_minutes,
             "Ruhezeit fürs Kompaktieren muss unter dem Cache-Fenster liegen"
         );
         anyhow::ensure!(
-            (0.0..=100.0).contains(&limit.threshold),
-            "Limit-Schwelle muss zwischen 0 und 100 liegen"
+            limit.threshold > 0.0 && limit.threshold <= 100.0,
+            "Limit-Schwelle muss über 0 und höchstens bei 100 liegen"
         );
         anyhow::ensure!(
             limit.resume_below > 0.0 && limit.resume_below <= 100.0,
@@ -270,7 +270,8 @@ mod tests {
             .expect("Einstellungen");
         assert!(paused.limit_compact.enabled);
         assert_eq!(paused.limit_compact.effective_resume_below(), 70.0);
-        assert!(Config::parse(r#"{"limit_compact":{"cache_ttl_minutes":0}}"#).is_ok());
+        assert!(Config::parse(r#"{"limit_compact":{"cache_ttl_minutes":0}}"#).is_err());
+        assert!(Config::parse(r#"{"limit_compact":{"threshold":0}}"#).is_err());
     }
 
     #[test]

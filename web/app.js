@@ -76,7 +76,7 @@ function weeklyPace(profile, threshold) {
 }
 
 function paceLabel(profile) {
-  const pace = weeklyPace(profile, Number(dashboard?.config?.threshold) || 98);
+  const pace = weeklyPace(profile, Number(dashboard?.config?.threshold ?? 98));
   if (!pace) return "";
   return `Wochenrest ${Math.round(pace.headroom)}% · braucht ${pace.pace.toLocaleString("de-DE", { maximumFractionDigits: 2 })}%/Std. bis zum Reset`;
 }

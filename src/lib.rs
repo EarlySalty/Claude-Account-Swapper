@@ -2042,13 +2042,15 @@ impl App {
             return Ok(None);
         }
         log_event(&format!(
-            "Prognose für {}: gemessen 5h {:.1}%, 7d {:.1}%, Alter {} s; prognostiziert 5h {:.1}%, 7d {:.1}%, Reserve {reserve}%",
+            "Prognose für {}: gemessen 5h {:.1}%, 7d {:.1}%, Alter {} s; prognostiziert 5h {:.1}%, 7d {:.1}%, Reserve 5h {:.1}%, 7d {:.1}%",
             active.name,
             current.usage.five_hour.utilization,
             current.usage.seven_day.utilization,
             now.saturating_sub(current.fetched_at),
             projected[0],
-            projected[1]
+            projected[1],
+            config::effective_reserve(reserve, five_hour),
+            config::effective_reserve(reserve, seven_day)
         ));
         let mut safe = Vec::new();
         for profile in profiles {
