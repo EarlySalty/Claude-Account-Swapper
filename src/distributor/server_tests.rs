@@ -27,9 +27,21 @@ struct Fake {
     threads: Option<Value>,
     hang: Arc<AtomicBool>,
     quota: Arc<Mutex<Option<Value>>>,
+    refreshed: Arc<Mutex<Option<Value>>>,
+    refresh_fails: Arc<AtomicBool>,
 }
 
 impl Sources for Fake {
+    fn refresh_limits(&self) -> Result<()> {
+        if self.refresh_fails.load(Ordering::SeqCst) {
+            bail!("refresh refused");
+        }
+        if let Some(config) = self.refreshed.lock().unwrap().take() {
+            *self.config.lock().unwrap() = Some(config);
+        }
+        Ok(())
+    }
+
     fn t3_config(&self) -> Result<Value> {
         while self.hang.load(Ordering::SeqCst) {
             thread::sleep(Pause::from_millis(10));
@@ -80,6 +92,7 @@ fn fake(instance: &str, checked: DateTime<Utc>, reset: DateTime<Utc>) -> Fake {
         threads: Some(json!({"threads": []})),
         hang: Arc::default(),
         quota: Arc::default(),
+        ..Fake::default()
     }
 }
 
@@ -264,6 +277,30 @@ fn outages_show_up_as_problems_and_the_last_accounts_stay() {
     );
     let text = state.to_string();
     assert!(!text.contains("postgres://"), "{text}");
+}
+
+#[test]
+fn a_poll_asks_t3_for_fresh_limits_and_reports_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.json"), "{}").unwrap();
+    let (_, reset) = times();
+    let sources = fake("a", Utc::now() - chrono::Duration::hours(1), reset);
+    let fresh = fake("a", Utc::now(), reset).config.lock().unwrap().take();
+    *sources.refreshed.lock().unwrap() = fresh;
+    let refresh_fails = Arc::clone(&sources.refresh_fails);
+    let (engine, _) = engine(setup(dir.path(), Vec::new()), sources, UNREACHABLE);
+
+    refresh_fails.store(true, Ordering::SeqCst);
+    engine.poll();
+    let refused = codes(&get(&engine, "/v1/state").body);
+    assert!(refused.contains(&"usage_source_unreachable".to_owned()));
+    assert!(refused.contains(&"usage_stale".to_owned()));
+
+    refresh_fails.store(false, Ordering::SeqCst);
+    engine.poll();
+    let served = codes(&get(&engine, "/v1/state").body);
+    assert!(!served.contains(&"usage_source_unreachable".to_owned()));
+    assert!(!served.contains(&"usage_stale".to_owned()));
 }
 
 #[test]

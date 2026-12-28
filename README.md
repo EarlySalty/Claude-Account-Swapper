@@ -285,7 +285,7 @@ Ausschalten: `systemctl --user disable --now claude-account-sync.service`. Ohne 
 
 ## Verteiler (Account-Auswahl, Schattenmodus)
 
-`claude-account distributor --socket <pfad> --config <pfad>` liest alle fünf Minuten die Kontingente der in T3 eingerichteten Accounts und beantwortet über einen Unix-Socket, welches Modell auf welchem Account als Nächstes liefe. Er läuft nur im Schattenmodus: Er startet nichts und ändert am Wechsel bei vollem Limit nichts.
+`claude-account distributor --socket <pfad> --config <pfad>` lässt T3 alle fünf Minuten die Kontingente seiner Accounts neu abrufen, liest sie und beantwortet über einen Unix-Socket, welches Modell auf welchem Account als Nächstes liefe. Er läuft nur im Schattenmodus: Er startet nichts und ändert am Wechsel bei vollem Limit nichts.
 
 Die Unit `systemd/claude-account-distributor.service` wird nicht von `install.sh` eingerichtet. Zum Einrichten `__BINARY__` durch den Pfad zu `claude-account` ersetzen, die Datei nach `~/.config/systemd/user/` legen und mit `systemctl --user enable --now claude-account-distributor.service` starten. Die Unit erwartet die Konfiguration unter `~/.claude-account-distributor/config.json`. Die Datei enthält die Datenbank-URL, also auf Modus `0600` setzen.
 

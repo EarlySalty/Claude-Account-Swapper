@@ -73,6 +73,7 @@ impl Account {
 }
 
 pub trait Sources: Send + Sync {
+    fn refresh_limits(&self) -> Result<()>;
     fn t3_config(&self) -> Result<Value>;
     fn t3_shell(&self) -> Result<Value>;
     fn quota(&self, url: &str) -> Result<Value>;
@@ -83,6 +84,16 @@ pub struct LiveSources {
 }
 
 impl Sources for LiveSources {
+    fn refresh_limits(&self) -> Result<()> {
+        self.client
+            .connect()?
+            .call(
+                "server.refreshProviders",
+                serde_json::json!({ "limitsOnly": true }),
+            )
+            .map(|_| ())
+    }
+
     fn t3_config(&self) -> Result<Value> {
         self.client
             .connect()?

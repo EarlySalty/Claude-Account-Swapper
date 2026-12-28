@@ -527,15 +527,16 @@ impl Engine {
     }
 
     pub fn poll(&self) {
+        let refreshed = self.sources.refresh_limits();
         let now = Utc::now();
-        self.read_t3(now);
+        self.read_t3(refreshed, now);
         let synced = self.sync_store(now);
         self.database("sync", &synced);
         lock(&self.inner).check_stale(now);
         self.recheck_blocked_roles(now);
     }
 
-    fn read_t3(&self, now: DateTime<Utc>) {
+    fn read_t3(&self, refreshed: Result<()>, now: DateTime<Utc>) {
         let tiers = sources::saved_plan_tiers(&self.setup.switcher_store);
         let config = self
             .sources
@@ -548,6 +549,9 @@ impl Engine {
             cached
         });
         let mut source_errors = Vec::new();
+        if let Err(error) = refreshed {
+            source_errors.push(format!("T3 limit refresh: {error:#}"));
+        }
         for (index, url) in self.setup.quota_urls.iter().enumerate() {
             let applied = self
                 .sources
