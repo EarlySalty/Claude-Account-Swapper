@@ -2,6 +2,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::thread;
 
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -237,11 +238,12 @@ fn handle(engine: &Engine, mut request: Request) {
     }
 }
 
-pub fn serve(server: Server, engine: Arc<Engine>) {
+pub fn serve(server: &Server, engine: Arc<Engine>) -> Result<()> {
     for request in server.incoming_requests() {
         let engine = Arc::clone(&engine);
         thread::spawn(move || handle(&engine, request));
     }
+    bail!("Der Socket-Dienst nimmt keine Anfragen mehr an.")
 }
 
 #[cfg(test)]

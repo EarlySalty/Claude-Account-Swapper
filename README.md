@@ -307,7 +307,7 @@ Die Unit `systemd/claude-account-distributor.service` wird nicht von `install.sh
 | `t3Url` | nein | `http://127.0.0.1:3773` | Adresse des T3-Servers. |
 | `t3Bin` | nein | `~/.local/bin/t3` | T3-Programm. |
 | `effortDefaultsPath` | nein | keiner | JSON-Objekt Modell zu Effort, gilt, wenn die Rollendatei keinen nennt. Sonst `high`. |
-| `modelAliases` | nein | `{}` | Kurzname zu vollem Modellnamen, wie ihn die Rollendatei verwenden darf. Ohne Eintrag bleibt ein Kurzname unbekannt und wird als nicht verfügbar geführt. |
+| `modelAliases` | nein | `{}` | Kurzname zu vollem Modellnamen, wie ihn die Rollendatei verwenden darf, auch als Schlüssel bei Effort und Anbieter. Ohne Eintrag bleibt ein Kurzname unbekannt und wird als nicht verfügbar geführt. |
 | `harnessPrefixes` | nein | `[]` | Namensanfänge von GPT-Modellen, die im Claude-Harness auf der Instanz `claudeAgent` laufen. |
 | `quotaSources` | nein | `[]` | Zusätzliche Quellen für Anbieter ohne Limits in T3, je `url` mit der vollen Adresse des `GET /quota`. |
 | `pollSeconds` | nein | `300` | Abstand der Abfragen in Sekunden. |
@@ -315,7 +315,7 @@ Die Unit `systemd/claude-account-distributor.service` wird nicht von `install.sh
 
 `~/` wird in `pyramidPath`, `t3Bin`, `effortDefaultsPath` und `statePath` aufgelöst. Unbekannte Felder und leere Einträge in `modelAliases` oder `harnessPrefixes` beenden den Start mit einem Fehler.
 
-**Ohne `harnessPrefixes`** kennt der Verteiler keine Harness-Modelle. Er ordnet sie dann den Codex-Accounts zu und nennt als Instanz den Codex-Account statt `claudeAgent`; gibt es keinen Codex-Account, findet er für das Modell keinen Account. Das Claude-Kontingent wird dadurch nicht belastet, die Antwort passt aber nicht dazu, wie das Modell tatsächlich gestartet wird. Der Dienst schreibt beim Start eine Zeile ins Protokoll, wenn die Liste leer ist.
+**Ohne `harnessPrefixes`** kennt der Verteiler keine Harness-Modelle. Er ordnet sie dann den Codex-Accounts zu, solange die Rollendatei keinen anderen Anbieter als Claude festlegt, und nennt als Instanz den Codex-Account statt `claudeAgent`; gibt es keinen Codex-Account, findet er für das Modell keinen Account. Das Claude-Kontingent wird dadurch nicht belastet, die Antwort passt aber nicht dazu, wie das Modell tatsächlich gestartet wird. Der Dienst schreibt beim Start eine Zeile ins Protokoll, wenn die Liste leer ist.
 
 ## Sicherheit
 

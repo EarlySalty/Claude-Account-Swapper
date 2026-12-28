@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::model::{Window, WindowKind};
-use super::pyramid::default_driver;
+use super::pyramid::{default_driver, known_family};
 use crate::t3;
 
 const SOURCE_TIMEOUT_SECONDS: u64 = 20;
@@ -35,13 +35,21 @@ pub struct Account {
     pub models: Vec<String>,
     pub models_complete: bool,
     pub detected_eur: Option<u32>,
+    pub from_source: bool,
 }
 
 impl Account {
     pub fn offers(&self, model: &str) -> bool {
-        !self.models_complete
-            || self.models.is_empty()
-            || self.models.iter().any(|slug| slug == model)
+        let unlisted = !self.models_complete || self.models.is_empty();
+        self.models.iter().any(|slug| slug == model) || (unlisted && known_family(model))
+    }
+
+    pub fn forget_source_values(&mut self) {
+        if self.from_source {
+            self.pools = pools(&self.driver, None);
+            self.checked_at = None;
+            self.from_source = false;
+        }
     }
 
     pub fn pool_for(&self, model: &str) -> Option<&Pool> {
@@ -277,6 +285,7 @@ fn account(provider: &Value, tiers: &HashMap<String, u32>) -> Option<Account> {
         models,
         models_complete: provider.get("modelsIncomplete").and_then(Value::as_bool) != Some(true),
         detected_eur,
+        from_source: false,
         instance_id,
         driver,
     })
@@ -317,18 +326,17 @@ pub fn apply_quota(accounts: &mut [Account], quota: &Value, now: DateTime<Utc>) 
         };
         account.pools = pools(&account.driver, entry.get("windows"));
         account.checked_at = Some(now);
+        account.from_source = true;
     }
     Ok(())
 }
 
 pub fn charged_instance(accounts: &[Account], instance_id: &str, model: &str) -> String {
-    let native = |account: &&Account| account.driver == "codex";
-    let foreign = default_driver(model) == "codex"
-        && !accounts
+    let harness_run = default_driver(model) == "codex"
+        && accounts
             .iter()
-            .filter(native)
-            .any(|account| account.instance_id == instance_id);
-    foreign
+            .any(|account| account.instance_id == instance_id && account.driver == "claudeAgent");
+    harness_run
         .then(|| codex_account(accounts))
         .flatten()
         .map_or_else(
@@ -461,6 +469,7 @@ mod tests {
         let config = json!({"providers": [
             provider("claude-one", "claudeAgent", "A", json!([])),
             provider("codex", "codex", "A", json!([])),
+            provider("other", "antigravity", "A", json!([])),
         ]});
         let accounts = parse_accounts(&config, &HashMap::new()).unwrap();
         let thread = |status: &str, model: &str, extra: Value| {
@@ -484,5 +493,30 @@ mod tests {
         let running = running_by_account(&shell, &accounts).unwrap();
         assert_eq!(running["claude-one"], 2);
         assert_eq!(running["codex"], 1);
+        for instance in ["other", "unknown"] {
+            assert_eq!(charged_instance(&accounts, instance, "gpt-6-x"), instance);
+        }
+        assert_eq!(
+            charged_instance(&accounts, "claude-one", "gpt-6-x"),
+            "codex"
+        );
+    }
+
+    #[test]
+    fn a_name_of_no_known_family_is_offered_only_when_listed() {
+        let config = json!({"providers": [provider("a", "grok", "A", json!([]))]});
+        let listed = parse_accounts(&config, &HashMap::new()).unwrap().remove(0);
+        let mut empty = listed.clone();
+        empty.models.clear();
+        let mut incomplete = listed.clone();
+        incomplete.models_complete = false;
+        for account in [&empty, &incomplete] {
+            for known in ["gpt-x", "claude-x", "gemini-x", "grok-x"] {
+                assert!(account.offers(known), "{known}");
+            }
+            assert!(!account.offers("short"));
+        }
+        assert!(incomplete.offers("model-a"));
+        assert!(!listed.offers("grok-x"));
     }
 }

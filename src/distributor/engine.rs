@@ -45,6 +45,8 @@ struct Inner {
     latest_sample: HashMap<(String, String, String), DateTime<Utc>>,
     history_loaded: bool,
     problems: BTreeMap<(ProblemCode, Option<String>), Problem>,
+    blocked_roles: BTreeMap<String, DateTime<Utc>>,
+    database_causes: BTreeMap<&'static str, String>,
     decisions: VecDeque<Decision>,
 }
 
@@ -55,6 +57,20 @@ impl Inner {
 
     fn approved(&self, instance_id: &str) -> bool {
         self.settings_known && self.settings_of(instance_id).approved()
+    }
+
+    fn adopt_settings(&mut self, loaded: HashMap<String, Settings>) {
+        let seen: Vec<String> = self
+            .settings
+            .iter()
+            .filter(|(_, settings)| settings.seen_subscription)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.settings = loaded;
+        self.settings_known = true;
+        for id in seen {
+            self.settings.entry(id).or_default().seen_subscription = true;
+        }
     }
 
     fn running_of(&self, instance_id: &str) -> u32 {
@@ -84,6 +100,60 @@ impl Inner {
         match result {
             Ok(()) => self.clear_problem(code, None),
             Err(message) => self.set_problem(code, None, message),
+        }
+    }
+
+    fn new_database_cause(
+        &mut self,
+        operation: &'static str,
+        cause: Option<String>,
+    ) -> Option<String> {
+        let Some(cause) = cause else {
+            self.database_causes.remove(operation);
+            return None;
+        };
+        if self.database_causes.get(operation) == Some(&cause) {
+            return None;
+        }
+        let line = format!("database {operation} failed: {cause}");
+        self.database_causes.insert(operation, cause);
+        Some(line)
+    }
+
+    fn problem_views(&self) -> Vec<Problem> {
+        let blocked = self.blocked_roles.iter().map(|(role, since)| Problem {
+            code: ProblemCode::NoAccountFree,
+            instance_id: None,
+            message: format!("no account free for role {role}"),
+            since: *since,
+        });
+        self.problems.values().cloned().chain(blocked).collect()
+    }
+
+    fn note_pyramid<'a>(&mut self, pyramid: Result<Pyramid<'a>>) -> Option<Pyramid<'a>> {
+        match pyramid {
+            Ok(pyramid) => {
+                self.clear_problem(ProblemCode::PyramidUnreadable, None);
+                Some(pyramid)
+            }
+            Err(error) => {
+                self.set_problem(ProblemCode::PyramidUnreadable, None, &format!("{error:#}"));
+                None
+            }
+        }
+    }
+
+    fn release_free_roles(&mut self, pyramid: &Pyramid, now: DateTime<Utc>) {
+        let blocked: Vec<String> = self.blocked_roles.keys().cloned().collect();
+        for role in blocked {
+            let free = pyramid.models(&role).is_none_or(|models| {
+                self.candidates(pyramid, &role, &models, now)
+                    .iter()
+                    .any(|(_, _, entry)| entry.excluded().is_none())
+            });
+            if free {
+                self.blocked_roles.remove(&role);
+            }
         }
     }
 
@@ -223,9 +293,12 @@ impl Inner {
                     .iter()
                     .find(|account| account.instance_id == hint)
             });
+            let family = pyramid::default_driver(model);
             let driver = match hinted {
-                Some(account) if pyramid::default_driver(model) != "codex" => &account.driver,
-                _ => pyramid::default_driver(model),
+                Some(account) if family != "codex" || account.driver != "claudeAgent" => {
+                    &account.driver
+                }
+                _ => family,
             };
             for account in self.accounts.iter().filter(|a| a.driver == driver) {
                 let pool = account.pool_for(model);
@@ -265,6 +338,7 @@ impl Inner {
             if let Some(previous) = previous.filter(|previous| empty(account) && !empty(previous)) {
                 account.pools = previous.pools.clone();
                 account.checked_at = previous.checked_at;
+                account.from_source = previous.from_source;
             }
             if account.detected_eur.is_none() {
                 account.detected_eur = previous.and_then(|previous| previous.detected_eur);
@@ -404,20 +478,47 @@ impl Engine {
         (engine, queue)
     }
 
-    fn database(&self, result: &Result<()>) {
-        let result = result
-            .as_ref()
-            .map(|_| ())
-            .map_err(|_| DATABASE_MESSAGE.to_owned());
-        lock(&self.inner).note(ProblemCode::DatabaseUnreachable, &result);
+    fn database<T>(&self, operation: &'static str, result: &Result<T>) {
+        let cause = result.as_ref().err().map(|error| format!("{error:#}"));
+        let mut inner = lock(&self.inner);
+        let status = match cause {
+            Some(_) => Err(DATABASE_MESSAGE.to_owned()),
+            None => Ok(()),
+        };
+        inner.note(ProblemCode::DatabaseUnreachable, &status);
+        let line = inner.new_database_cause(operation, cause);
+        drop(inner);
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+    }
+
+    fn read_pyramid(&self) -> Result<Pyramid<'_>> {
+        Pyramid::read(
+            &self.setup.pyramid_path,
+            self.setup.effort_defaults_path.as_deref(),
+            &self.setup.names,
+        )
+    }
+
+    fn recheck_blocked_roles(&self, now: DateTime<Utc>) {
+        if lock(&self.inner).blocked_roles.is_empty() {
+            return;
+        }
+        let pyramid = self.read_pyramid();
+        let mut inner = lock(&self.inner);
+        if let Some(pyramid) = inner.note_pyramid(pyramid) {
+            inner.release_free_roles(&pyramid, now);
+        }
     }
 
     pub fn poll(&self) {
         let now = Utc::now();
         self.read_t3(now);
         let synced = self.sync_store(now);
-        self.database(&synced);
+        self.database("sync", &synced);
         lock(&self.inner).check_stale(now);
+        self.recheck_blocked_roles(now);
     }
 
     fn read_t3(&self, now: DateTime<Utc>) {
@@ -427,7 +528,11 @@ impl Engine {
             .t3_config()
             .and_then(|config| sources::parse_accounts(&config, &tiers));
         let mut problem = config.as_ref().err().map(|error| format!("{error:#}"));
-        let mut accounts = config.unwrap_or_else(|_| lock(&self.inner).accounts.clone());
+        let mut accounts = config.unwrap_or_else(|_| {
+            let mut cached = lock(&self.inner).accounts.clone();
+            cached.iter_mut().for_each(Account::forget_source_values);
+            cached
+        });
         let mut source_errors = Vec::new();
         for (index, url) in self.setup.quota_urls.iter().enumerate() {
             let applied = self
@@ -463,17 +568,7 @@ impl Engine {
         let subscribed: Vec<String> = {
             let mut inner = lock(&self.inner);
             if let Ok(loaded) = &loaded {
-                let seen: Vec<String> = inner
-                    .settings
-                    .iter()
-                    .filter(|(_, settings)| settings.seen_subscription)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                inner.settings = loaded.clone();
-                inner.settings_known = true;
-                for id in seen {
-                    inner.settings.entry(id).or_default().seen_subscription = true;
-                }
+                inner.adopt_settings(loaded.clone());
             }
             let subscribed: Vec<String> = inner
                 .accounts
@@ -518,14 +613,17 @@ impl Engine {
             return Ok(());
         }
         let stored = store.samples_since(now - chrono::Duration::days(SAMPLE_DAYS))?;
+        {
+            let mut inner = lock(&self.inner);
+            let mut samples: Vec<Sample> = stored;
+            samples.extend(inner.samples.drain(..));
+            samples.sort_by(|a, b| sample_key(a).cmp(&sample_key(b)));
+            samples.dedup_by(|a, b| sample_key(a) == sample_key(b));
+            inner.samples = samples.into();
+            inner.measured = measure::measure(&inner.samples);
+        }
         let decisions = store.latest_decisions(MAX_DECISIONS as i64)?;
         let mut inner = lock(&self.inner);
-        let mut samples: Vec<Sample> = stored;
-        samples.extend(inner.samples.drain(..));
-        samples.sort_by(|a, b| sample_key(a).cmp(&sample_key(b)));
-        samples.dedup_by(|a, b| sample_key(a) == sample_key(b));
-        inner.samples = samples.into();
-        inner.measured = measure::measure(&inner.samples);
         for decision in decisions {
             if inner.decisions.len() < MAX_DECISIONS
                 && !inner.decisions.iter().any(|known| known.id == decision.id)
@@ -545,7 +643,7 @@ impl Engine {
             mode: Mode::Shadow,
             generated_at: now,
             accounts: inner.account_views(now),
-            problems: inner.problems.values().cloned().collect(),
+            problems: inner.problem_views(),
         }
     }
 
@@ -559,26 +657,32 @@ impl Engine {
     pub fn change(&self, instance_id: &str, apply: impl FnOnce(&mut Settings)) -> Result<()> {
         let mut store = lock(&self.store);
         let stored = store.settings();
-        self.database(&stored.as_ref().map(|_| ()).map_err(|_| anyhow::anyhow!("")));
-        let mut settings = stored?
-            .remove(instance_id)
-            .unwrap_or_else(|| lock(&self.inner).settings_of(instance_id));
-        settings.seen_subscription |= lock(&self.inner).settings_of(instance_id).seen_subscription;
+        self.database("settings read", &stored);
+        let stored = stored?;
+        let mut settings = {
+            let mut inner = lock(&self.inner);
+            let mut settings = stored
+                .get(instance_id)
+                .cloned()
+                .unwrap_or_else(|| inner.settings_of(instance_id));
+            inner.adopt_settings(stored);
+            settings.seen_subscription |= inner.settings_of(instance_id).seen_subscription;
+            write_cache(&self.setup.state_path, &inner.settings);
+            settings
+        };
         apply(&mut settings);
         let saved = store.save_settings(instance_id, &settings);
-        self.database(&saved);
+        self.database("settings write", &saved);
         saved?;
         let mut inner = lock(&self.inner);
         inner.settings.insert(instance_id.to_owned(), settings);
-        if inner.settings_known {
-            write_cache(&self.setup.state_path, &inner.settings);
-        }
+        write_cache(&self.setup.state_path, &inner.settings);
         Ok(())
     }
 
     pub fn history(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<History> {
         let series = lock(&self.store).series(from, to);
-        self.database(&series.as_ref().map(|_| ()).map_err(|_| anyhow::anyhow!("")));
+        self.database("history read", &series);
         let mut series = series?;
         for one in &mut series {
             one.points = measure::thin(std::mem::take(&mut one.points), measure::MAX_POINTS);
@@ -597,23 +701,15 @@ impl Engine {
 
     pub fn pick(&self, request: PickRequest) -> Option<Decision> {
         let now = Utc::now();
-        let pyramid = Pyramid::read(
-            &self.setup.pyramid_path,
-            self.setup.effort_defaults_path.as_deref(),
-            &self.setup.names,
-        );
+        let pyramid = self.read_pyramid();
         let mut inner = lock(&self.inner);
-        let (candidates, pyramid) = match pyramid {
-            Ok(pyramid) => {
-                inner.clear_problem(ProblemCode::PyramidUnreadable, None);
+        let pyramid = inner.note_pyramid(pyramid);
+        let candidates = match &pyramid {
+            Some(pyramid) => {
                 let models = pyramid.models(&request.role)?;
-                let candidates = inner.candidates(&pyramid, &request.role, &models, now);
-                (candidates, Some(pyramid))
+                inner.candidates(pyramid, &request.role, &models, now)
             }
-            Err(error) => {
-                inner.set_problem(ProblemCode::PyramidUnreadable, None, &format!("{error:#}"));
-                (Vec::new(), None)
-            }
+            None => Vec::new(),
         };
         let entries: Vec<Entry> = candidates.iter().map(|c| c.2.clone()).collect();
         let ranks = rules::ranks(&entries, now);
@@ -627,13 +723,12 @@ impl Engine {
             }
         });
         if pick.is_some() {
-            inner.clear_problem(ProblemCode::NoAccountFree, None);
+            inner.blocked_roles.remove(&request.role);
         } else if pyramid.is_some() {
-            inner.set_problem(
-                ProblemCode::NoAccountFree,
-                None,
-                &format!("no account free for role {}", request.role),
-            );
+            inner
+                .blocked_roles
+                .entry(request.role.clone())
+                .or_insert(now);
         }
         let decision = Decision {
             id: uuid::Uuid::new_v4().to_string(),
@@ -682,12 +777,38 @@ impl Engine {
             }
             while let Some(decision) = waiting.front() {
                 let saved = lock(&self.store).add_decision(decision);
-                self.database(&saved);
+                self.database("decision write", &saved);
                 if saved.is_err() {
                     break;
                 }
                 waiting.pop_front();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_cause_is_logged_once_per_change_and_without_the_url() {
+        let url = "postgres://nobody:marker-secret@127.0.0.1:1/none";
+        let mut store = Store::new(url).unwrap();
+        let mut cause = || Some(format!("{:#}", store.settings().unwrap_err()));
+        let mut inner = Inner::default();
+        let line = inner.new_database_cause("sync", cause()).unwrap();
+        assert!(line.contains("error connecting to server: "), "{line}");
+        assert!(!line.contains("marker-secret"), "{line}");
+        assert!(!line.contains("postgres://"), "{line}");
+        assert_eq!(inner.new_database_cause("sync", cause()), None);
+        assert!(inner.new_database_cause("history read", cause()).is_some());
+        assert!(
+            inner
+                .new_database_cause("sync", Some("another cause".to_owned()))
+                .is_some()
+        );
+        assert_eq!(inner.new_database_cause("sync", None), None);
+        assert!(inner.new_database_cause("sync", cause()).is_some());
     }
 }

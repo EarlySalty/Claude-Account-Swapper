@@ -269,9 +269,14 @@ impl Store {
                 &[&limit],
             )
         })?;
-        Ok(rows
+        let decisions: Vec<Decision> = rows
             .iter()
             .filter_map(|row| serde_json::from_value(row.get(0)).ok())
-            .collect())
+            .collect();
+        let unreadable = rows.len() - decisions.len();
+        if unreadable > 0 {
+            eprintln!("{unreadable} stored decisions are not readable");
+        }
+        Ok(decisions)
     }
 }

@@ -7,6 +7,7 @@ use serde_json::Value;
 pub const HARNESS_INSTANCE: &str = "claudeAgent";
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 const DEFAULT_EFFORT: &str = "high";
+
 #[derive(Default)]
 pub struct ModelNames {
     pub aliases: HashMap<String, String>,
@@ -25,6 +26,19 @@ impl ModelNames {
     fn resolve<'a>(&'a self, model: &'a str) -> &'a str {
         self.aliases.get(model).map_or(model, String::as_str)
     }
+
+    fn keys<'a>(&'a self, model: &'a str) -> Vec<&'a str> {
+        let full = self.resolve(model);
+        let mut keys: Vec<&str> = self
+            .aliases
+            .iter()
+            .filter(|(_, target)| *target == full)
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        keys.sort_unstable();
+        keys.insert(0, full);
+        keys
+    }
 }
 
 pub fn default_driver(model: &str) -> &'static str {
@@ -37,6 +51,14 @@ pub fn default_driver(model: &str) -> &'static str {
     } else {
         "grok"
     }
+}
+
+pub fn known_family(model: &str) -> bool {
+    default_driver(model) != "grok" || model.starts_with("grok-")
+}
+
+fn is_effort(effort: &str) -> bool {
+    EFFORTS.contains(&effort)
 }
 
 pub struct Pyramid<'a> {
@@ -89,39 +111,45 @@ impl<'a> Pyramid<'a> {
             .any(|prefix| model.starts_with(prefix))
     }
 
+    fn lookup<'v>(
+        &self,
+        section: Option<&'v Value>,
+        model: &str,
+        accept: fn(&str) -> bool,
+    ) -> Option<&'v str> {
+        let section = section?;
+        self.names
+            .keys(model)
+            .into_iter()
+            .find_map(|key| section.get(key)?.as_str().filter(|value| accept(value)))
+    }
+
     pub fn provider_hint(&self, role: &str, model: &str) -> Option<&str> {
-        fn hint(value: Option<&Value>) -> Option<&str> {
-            value
-                .and_then(Value::as_str)
-                .filter(|hint| !hint.is_empty())
-        }
-        hint(
-            self.value
-                .get("rollen_provider")
-                .and_then(|roles| roles.get(role))
-                .and_then(|models| models.get(model)),
-        )
-        .or_else(|| {
-            hint(
-                self.value
-                    .get("modell_provider")
-                    .and_then(|models| models.get(model)),
-            )
-        })
+        let by_role = self
+            .value
+            .get("rollen_provider")
+            .and_then(|roles| roles.get(role));
+        [by_role, self.value.get("modell_provider")]
+            .into_iter()
+            .find_map(|section| self.lookup(section, model, |hint| !hint.is_empty()))
     }
 
     pub fn effort(&self, role: &str, model: &str) -> String {
-        fn valid(value: Option<&str>) -> Option<&str> {
-            value.filter(|effort| EFFORTS.contains(effort))
-        }
         let by_role = self
             .value
             .get("rollen_effort")
             .and_then(|roles| roles.get(role));
         [by_role, self.value.get("modell_effort")]
             .into_iter()
-            .find_map(|section| valid(section?.get(model)?.as_str()))
-            .or_else(|| valid(self.defaults.get(model).map(String::as_str)))
+            .find_map(|section| self.lookup(section, model, is_effort))
+            .or_else(|| {
+                self.names.keys(model).into_iter().find_map(|key| {
+                    self.defaults
+                        .get(key)
+                        .map(String::as_str)
+                        .filter(|effort| is_effort(effort))
+                })
+            })
             .unwrap_or(DEFAULT_EFFORT)
             .to_owned()
     }
@@ -172,6 +200,38 @@ mod tests {
         );
         assert_eq!(pyramid.provider_hint("build", "m"), Some("b"));
         assert_eq!(pyramid.provider_hint("other", "m"), Some("a"));
+    }
+
+    #[test]
+    fn every_model_keyed_section_accepts_the_alias_or_the_full_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pyramid.json");
+        let defaults = dir.path().join("defaults.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"rollen":{},"modell_provider":{"short":"a"},
+            "rollen_provider":{"build":{"short":"b"}},"modell_effort":{"short":"low"},
+            "rollen_effort":{"build":{"short":"xhigh"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(&defaults, r#"{"short":"medium"}"#).unwrap();
+        let pyramid = Pyramid::read(&path, Some(&defaults), names()).unwrap();
+        for model in ["short", "claude-y"] {
+            assert_eq!(pyramid.provider_hint("build", model), Some("b"));
+            assert_eq!(pyramid.provider_hint("other", model), Some("a"));
+            assert_eq!(pyramid.effort("build", model), "xhigh");
+            assert_eq!(pyramid.effort("other", model), "low");
+        }
+        std::fs::write(&path, r#"{"version":1,"rollen":{}}"#).unwrap();
+        let pyramid = Pyramid::read(&path, Some(&defaults), names()).unwrap();
+        assert_eq!(pyramid.effort("build", "claude-y"), "medium");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"rollen":{},"modell_effort":{"short":"low","claude-y":"high"}}"#,
+        )
+        .unwrap();
+        let pyramid = Pyramid::read(&path, Some(&defaults), names()).unwrap();
+        assert_eq!(pyramid.effort("build", "claude-y"), "high");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -8,10 +10,12 @@ use std::time::{Duration as Pause, Instant};
 
 use anyhow::{Result, bail};
 use chrono::{Duration, SecondsFormat};
+use postgres::config::Host;
 
 use super::*;
 use crate::distributor::engine::Setup;
 use crate::distributor::pyramid::ModelNames;
+use crate::distributor::rules::Settings;
 use crate::distributor::sources::Sources;
 use crate::distributor::store::Store;
 
@@ -22,6 +26,7 @@ struct Fake {
     config: Arc<Mutex<Option<Value>>>,
     threads: Option<Value>,
     hang: Arc<AtomicBool>,
+    quota: Arc<Mutex<Option<Value>>>,
 }
 
 impl Sources for Fake {
@@ -43,7 +48,10 @@ impl Sources for Fake {
     }
 
     fn quota(&self, _url: &str) -> Result<Value> {
-        bail!("bridge is down")
+        match self.quota.lock().unwrap().clone() {
+            Some(quota) => Ok(quota),
+            None => bail!("bridge is down"),
+        }
     }
 }
 
@@ -71,6 +79,7 @@ fn fake(instance: &str, checked: DateTime<Utc>, reset: DateTime<Utc>) -> Fake {
         }]})))),
         threads: Some(json!({"threads": []})),
         hang: Arc::default(),
+        quota: Arc::default(),
     }
 }
 
@@ -271,7 +280,7 @@ fn a_pick_over_the_socket_answers_quickly_while_sources_hang() {
     let polling = thread::spawn(move || poller.poll());
     let socket = dir.path().join("run").join("distributor.sock");
     let server = crate::web::bind_socket(&socket).unwrap();
-    thread::spawn(move || serve(server, engine));
+    thread::spawn(move || serve(&server, engine));
 
     let started = Instant::now();
     let mut stream = UnixStream::connect(&socket).unwrap();
@@ -310,7 +319,7 @@ fn picked(providers: Vec<Value>, pyramid: &str) -> Value {
     let sources = Fake {
         config: Arc::new(Mutex::new(Some(json!({"providers": providers})))),
         threads: Some(json!({"threads": []})),
-        hang: Arc::default(),
+        ..Fake::default()
     };
     let (engine, _) = engine(setup, sources, UNREACHABLE);
     engine.poll();
@@ -390,13 +399,257 @@ fn an_approval_survives_a_failed_read_in_both_directions() {
     }
 }
 
+fn required_database(url: Option<String>, required: bool) -> Option<String> {
+    assert!(url.is_some() || !required, "DATABASE_URL is required");
+    url
+}
+
+fn test_database() -> Option<String> {
+    required_database(
+        std::env::var("DATABASE_URL").ok(),
+        std::env::var_os("TB_TEST_REQUIRE_DB").is_some(),
+    )
+}
+
+#[test]
+#[should_panic(expected = "DATABASE_URL is required")]
+fn a_required_database_that_is_missing_fails_the_test() {
+    required_database(None, true);
+}
+
+fn forward(mut from: TcpStream, mut to: TcpStream) {
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(Shutdown::Both);
+    });
+}
+
+fn switched_database(url: &str) -> (String, Arc<AtomicBool>) {
+    let config = postgres::Config::from_str(url).unwrap();
+    let Some(Host::Tcp(host)) = config.get_hosts().first() else {
+        panic!("DATABASE_URL needs a TCP host");
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    let target = format!("{host}:{port}");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = listener.local_addr().unwrap().to_string();
+    let switched = url.replace(&format!("@{target}/"), &format!("@{local}/"));
+    assert_ne!(
+        switched, url,
+        "DATABASE_URL needs the form user@host:port/name"
+    );
+    let up = Arc::new(AtomicBool::new(false));
+    let open = Arc::clone(&up);
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            if !open.load(Ordering::SeqCst) {
+                continue;
+            }
+            let server = TcpStream::connect(&target).unwrap();
+            forward(client.try_clone().unwrap(), server.try_clone().unwrap());
+            forward(server, client);
+        }
+    });
+    (switched, up)
+}
+
+#[test]
+fn a_change_after_a_start_without_database_takes_every_stored_setting() {
+    let Some(url) = test_database() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let (changed, stored) = (format!("c-{id}"), format!("s-{id}"));
+    Store::new(&url)
+        .unwrap()
+        .save_settings(
+            &stored,
+            &Settings {
+                reserve_percent: 55,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+    let (checked, reset) = times();
+    let sources = fake(&changed, checked, reset);
+    {
+        let mut config = sources.config.lock().unwrap();
+        let providers = config.as_mut().unwrap()["providers"]
+            .as_array_mut()
+            .unwrap();
+        let mut second = providers[0].clone();
+        second["instanceId"] = json!(stored);
+        providers.push(second);
+    }
+    let (switched, up) = switched_database(&url);
+    let (engine, _) = engine(setup(dir.path(), Vec::new()), sources, &switched);
+    engine.poll();
+    assert_eq!(
+        get(&engine, "/v1/state").body["accounts"][0]["approved"],
+        false
+    );
+
+    up.store(true, Ordering::SeqCst);
+    let reply = put(
+        &engine,
+        &format!("/v1/accounts/{changed}"),
+        r#"{"approved":true}"#,
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["approved"], true);
+    let state = get(&engine, "/v1/state").body;
+    assert_eq!(state["accounts"][1]["approved"], true);
+    assert_eq!(state["accounts"][1]["reservePercent"], 55);
+    let decision = route(&engine, &Method::Post, "/v1/pick", PICK).body;
+    assert_eq!(decision["pick"]["model"], "claude-test-1");
+    let cached = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+    assert!(cached.contains(&stored), "{cached}");
+}
+
+fn first_window(engine: &Engine) -> (Value, Value) {
+    let account = get(engine, "/v1/state").body["accounts"][0].clone();
+    (
+        account["pools"][0]["windows"][0]["usedPercent"].clone(),
+        account["checkedAt"].clone(),
+    )
+}
+
+fn quota_answer(used: f64) -> Value {
+    json!({"version": 1, "accounts": [
+        {"id": "a", "windows": [{"id": "five_hour", "kind": "session", "usedPercent": used}]}
+    ]})
+}
+
+#[test]
+fn a_quota_source_keeps_refreshing_its_accounts_while_t3_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (checked, reset) = times();
+    let sources = fake("a", checked, reset);
+    sources.config.lock().unwrap().as_mut().unwrap()["providers"][0]["usageLimits"] = Value::Null;
+    *sources.quota.lock().unwrap() = Some(quota_answer(10.0));
+    let (config, quota) = (Arc::clone(&sources.config), Arc::clone(&sources.quota));
+    let urls = vec!["http://127.0.0.1:1/quota".to_owned()];
+    let (engine, _) = engine(setup(dir.path(), urls), sources, UNREACHABLE);
+    engine.poll();
+    let (used, first) = first_window(&engine);
+    assert_eq!(used, 10.0);
+
+    *config.lock().unwrap() = None;
+    *quota.lock().unwrap() = Some(quota_answer(50.0));
+    thread::sleep(Pause::from_millis(5));
+    engine.poll();
+    let (used, second) = first_window(&engine);
+    assert_eq!(used, 50.0);
+    assert_ne!(second, first);
+
+    *quota.lock().unwrap() = None;
+    engine.poll();
+    assert_eq!(first_window(&engine), (json!(50.0), second));
+
+    *quota.lock().unwrap() = Some(quota_answer(60.0));
+    engine.poll();
+    assert_eq!(first_window(&engine).0, 60.0);
+}
+
+#[test]
+fn windows_from_t3_win_over_a_quota_source_also_while_t3_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (checked, reset) = times();
+    let sources = fake("a", checked, reset);
+    *sources.quota.lock().unwrap() = Some(quota_answer(90.0));
+    let config = Arc::clone(&sources.config);
+    let urls = vec!["http://127.0.0.1:1/quota".to_owned()];
+    let (engine, _) = engine(setup(dir.path(), urls), sources, UNREACHABLE);
+    engine.poll();
+    *config.lock().unwrap() = None;
+    engine.poll();
+    assert_eq!(first_window(&engine), (json!(10.0), json!(stamp(checked))));
+}
+
+fn blocked(engine: &Engine) -> Vec<String> {
+    get(engine, "/v1/state").body["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|problem| problem["code"] == "no_account_free")
+        .map(|problem| {
+            assert_eq!(problem["instanceId"], Value::Null);
+            problem["message"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn every_role_keeps_its_own_no_account_free_until_accounts_are_free_again() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.json"), "{}").unwrap();
+    let reset = times().1;
+    let setup = setup(dir.path(), Vec::new());
+    std::fs::write(
+        &setup.pyramid_path,
+        r#"{"version":1,"rollen":{"build":{"modelle":["claude-test-1"]},
+            "check":{"modelle":["gpt-plain-test"]}}}"#,
+    )
+    .unwrap();
+    let providers = |used: f64| {
+        let mut codex = provider("codex", "codex", 10.0, reset);
+        codex["models"] = json!([{"slug": "gpt-plain-test"}]);
+        json!({"providers": [provider("a", "claudeAgent", used, reset), codex]})
+    };
+    let sources = Fake {
+        config: Arc::new(Mutex::new(Some(providers(99.0)))),
+        threads: Some(json!({"threads": []})),
+        ..Fake::default()
+    };
+    let config = Arc::clone(&sources.config);
+    let (engine, _) = engine(setup, sources, UNREACHABLE);
+    engine.poll();
+    route(&engine, &Method::Post, "/v1/pick", PICK);
+    let other = br#"{"role":"check","source":"test"}"#;
+    let decision = route(&engine, &Method::Post, "/v1/pick", other).body;
+    assert_eq!(decision["pick"]["instanceId"], "codex");
+    assert_eq!(blocked(&engine), ["no account free for role build"]);
+    engine.poll();
+    assert_eq!(blocked(&engine), ["no account free for role build"]);
+
+    *config.lock().unwrap() = Some(providers(10.0));
+    engine.poll();
+    assert_eq!(blocked(&engine), Vec::<String>::new());
+}
+
+#[test]
+fn a_gpt_model_follows_a_pin_to_another_driver_than_claude() {
+    let reset = times().1;
+    let decision = picked(
+        vec![
+            provider("codex", "codex", 40.0, reset),
+            provider("other", "antigravity", 10.0, reset),
+        ],
+        r#"{"version":1,"rollen":{"build":{"modelle":["gpt-plain-test"]}},
+            "modell_provider":{"gpt-plain-test":"other"}}"#,
+    );
+    let candidates = decision["candidates"].as_array().unwrap();
+    let instances: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate["model"] == "gpt-plain-test")
+        .map(|candidate| candidate["instanceId"].as_str().unwrap())
+        .collect();
+    assert_eq!(instances, ["other"]);
+}
+
+#[test]
+fn a_socket_server_that_stops_accepting_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = engine(setup(dir.path(), Vec::new()), Fake::default(), UNREACHABLE);
+    let server = crate::web::bind_socket(&dir.path().join("distributor.sock")).unwrap();
+    server.unblock();
+    assert!(serve(&server, engine).is_err());
+}
+
 #[test]
 fn settings_history_and_decisions_survive_a_restart() {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        assert!(
-            std::env::var_os("TB_TEST_REQUIRE_DB").is_none(),
-            "DATABASE_URL is required"
-        );
+    let Some(url) = test_database() else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();

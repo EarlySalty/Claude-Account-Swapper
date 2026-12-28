@@ -126,6 +126,5 @@ pub fn run(switcher_store: &Path, socket: &Path, config: &Path) -> Result<()> {
             thread::sleep(pause);
         }
     });
-    server::serve(server, engine);
-    Ok(())
+    server::serve(&server, engine)
 }

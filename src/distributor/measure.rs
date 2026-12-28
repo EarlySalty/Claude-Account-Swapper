@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -107,7 +107,7 @@ fn agent_rate(session: &[&Sample]) -> Option<f64> {
 }
 
 pub fn measure<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Measured {
-    let mut windows: HashMap<(&str, &str, &str), Vec<&Sample>> = HashMap::new();
+    let mut windows: BTreeMap<(&str, &str, &str), Vec<&Sample>> = BTreeMap::new();
     for sample in samples {
         windows
             .entry((&sample.instance_id, &sample.pool_id, &sample.window_id))
@@ -126,16 +126,18 @@ pub fn measure<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Measured {
         if let Some(rate) = agent_rate(session) {
             measured.rate.insert(key.clone(), rate);
         }
-        let weekly = windows.iter().find(|((i, p, w), series)| {
-            i == instance
-                && p == pool
-                && w != window
-                && account_wide(w)
-                && series.first().map(|sample| sample.kind) == Some(WindowKind::Weekly)
-        });
-        if let Some((_, weekly)) = weekly
-            && let Some(cost) = window_cost(session, weekly)
-        {
+        let cost = windows
+            .iter()
+            .filter(|((i, p, w), series)| {
+                i == instance
+                    && p == pool
+                    && w != window
+                    && account_wide(w)
+                    && series.first().map(|sample| sample.kind) == Some(WindowKind::Weekly)
+            })
+            .filter_map(|(_, long)| window_cost(session, long))
+            .max_by(f64::total_cmp);
+        if let Some(cost) = cost {
             measured.window_cost.insert(key, cost);
         }
     }
@@ -240,6 +242,27 @@ mod tests {
             three.window_cost[&("a".to_owned(), "default".to_owned())],
             12.0
         );
+    }
+
+    #[test]
+    fn window_cost_comes_from_the_shortest_long_window_whatever_its_name() {
+        for longer in ["a-month", "z-month"] {
+            let mut samples = windows(3, &[5.0, 6.0, 7.0]);
+            let month: Vec<Sample> = samples
+                .iter()
+                .filter(|sample| sample.window_id == "w")
+                .map(|sample| Sample {
+                    window_id: longer.to_owned(),
+                    used_percent: sample.used_percent / 4.0,
+                    ..sample.clone()
+                })
+                .collect();
+            samples.extend(month);
+            assert_eq!(
+                measure(&samples).window_cost[&("a".to_owned(), "default".to_owned())],
+                12.0
+            );
+        }
     }
 
     #[test]
