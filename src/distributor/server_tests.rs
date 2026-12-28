@@ -369,7 +369,10 @@ fn a_gpt_model_without_a_harness_prefix_stays_on_codex() {
     let claude = provider("claudeAgent", "claudeAgent", 10.0, reset);
     let alone = picked(vec![claude.clone()], roles);
     assert_eq!(alone["pick"], Value::Null);
-    assert_eq!(alone["candidates"].as_array().unwrap().len(), 0);
+    let candidates = alone["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["instanceId"], Value::Null);
+    assert_eq!(candidates[0]["excluded"], "model_not_available");
     let codex = provider("codex", "codex", 40.0, reset);
     let both = picked(vec![claude, codex], roles);
     assert_eq!(both["candidates"].as_array().unwrap().len(), 1);
@@ -636,6 +639,40 @@ fn a_gpt_model_follows_a_pin_to_another_driver_than_claude() {
         .map(|candidate| candidate["instanceId"].as_str().unwrap())
         .collect();
     assert_eq!(instances, ["other"]);
+}
+
+#[test]
+fn every_model_of_the_role_is_in_the_decision_also_without_an_account() {
+    let reset = times().1;
+    let claude = provider("claude", "claudeAgent", 10.0, reset);
+    let roles = r#"{"version":1,"rollen":{"build":{"modelle":
+        ["short","gemini-test","gpt-h-test","claude-test-1"]}}}"#;
+    for providers in [
+        vec![claude.clone()],
+        vec![claude.clone(), provider("grok", "grok", 5.0, reset)],
+    ] {
+        let decision = picked(providers, roles);
+        assert_eq!(decision["pick"]["instanceId"], "claude");
+        let candidates = decision["candidates"].as_array().unwrap();
+        let models: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            models,
+            ["short", "gemini-test", "gpt-h-test", "claude-test-1"]
+        );
+        for candidate in &candidates[..3] {
+            assert_eq!(candidate["excluded"], "model_not_available");
+            assert_eq!(candidate["instanceId"], Value::Null);
+            assert_eq!(candidate["rank"], Value::Null);
+        }
+        assert_eq!(candidates[3]["rank"], 1);
+    }
+    let mut own = claude;
+    own["models"] = json!([{"slug": "model-x"}]);
+    let decision = picked(vec![own], &roles.replace("short", "model-x"));
+    assert_eq!(decision["pick"]["model"], "model-x");
 }
 
 #[test]

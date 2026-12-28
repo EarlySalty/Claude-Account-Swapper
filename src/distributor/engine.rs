@@ -295,12 +295,16 @@ impl Inner {
             });
             let family = pyramid::default_driver(model);
             let driver = match hinted {
-                Some(account) if family != "codex" || account.driver != "claudeAgent" => {
-                    &account.driver
+                Some(account) if family != Some("codex") || account.driver != "claudeAgent" => {
+                    Some(account.driver.as_str())
                 }
                 _ => family,
             };
-            for account in self.accounts.iter().filter(|a| a.driver == driver) {
+            let serves = |account: &&Account| match driver {
+                Some(driver) => account.driver == driver,
+                None => account.offers(model),
+            };
+            for account in self.accounts.iter().filter(serves) {
                 let pool = account.pool_for(model);
                 let assessed = self.assess(account, pool, Some(model), account.usable, now);
                 let pool_id = pool.map_or("", |pool| pool.id.as_str());
@@ -454,6 +458,16 @@ fn write_cache(path: &std::path::Path, settings: &HashMap<String, Settings>) {
     if let Err(error) = written {
         eprintln!("settings cache not written: {error}");
     }
+}
+
+fn with_unserved(mut candidates: Vec<Candidate>, models: &[String]) -> Vec<Candidate> {
+    for model in models {
+        if !candidates.iter().any(|served| served.model == *model) {
+            candidates.push(Candidate::without_account(model));
+        }
+    }
+    candidates.sort_by_key(|candidate| models.iter().position(|model| *model == candidate.model));
+    candidates
 }
 
 impl Engine {
@@ -704,13 +718,13 @@ impl Engine {
         let pyramid = self.read_pyramid();
         let mut inner = lock(&self.inner);
         let pyramid = inner.note_pyramid(pyramid);
-        let candidates = match &pyramid {
-            Some(pyramid) => {
-                let models = pyramid.models(&request.role)?;
-                inner.candidates(pyramid, &request.role, &models, now)
-            }
+        let models = match &pyramid {
+            Some(pyramid) => pyramid.models(&request.role)?,
             None => Vec::new(),
         };
+        let candidates = pyramid.as_ref().map_or_else(Vec::new, |pyramid| {
+            inner.candidates(pyramid, &request.role, &models, now)
+        });
         let entries: Vec<Entry> = candidates.iter().map(|c| c.2.clone()).collect();
         let ranks = rules::ranks(&entries, now);
         let best = ranks.iter().position(|rank| *rank == Some(1));
@@ -730,6 +744,19 @@ impl Engine {
                 .entry(request.role.clone())
                 .or_insert(now);
         }
+        let candidates = candidates
+            .into_iter()
+            .zip(ranks)
+            .map(|((model, instance_id, entry), rank)| Candidate {
+                model,
+                instance_id: Some(instance_id),
+                phase: entry.assessment.phase,
+                rank,
+                excluded: entry.excluded(),
+                used_percent: entry.assessment.weekly_used,
+                resets_at: entry.assessment.weekly_resets_at,
+            })
+            .collect();
         let decision = Decision {
             id: uuid::Uuid::new_v4().to_string(),
             at: now,
@@ -740,19 +767,7 @@ impl Engine {
             old_pick: request.old_pick,
             role: request.role,
             source: request.source,
-            candidates: candidates
-                .into_iter()
-                .zip(ranks)
-                .map(|((model, instance_id, entry), rank)| Candidate {
-                    model,
-                    instance_id,
-                    phase: entry.assessment.phase,
-                    rank,
-                    excluded: entry.excluded(),
-                    used_percent: entry.assessment.weekly_used,
-                    resets_at: entry.assessment.weekly_resets_at,
-                })
-                .collect(),
+            candidates: with_unserved(candidates, &models),
         };
         inner.decisions.push_front(decision.clone());
         inner.decisions.truncate(MAX_DECISIONS);

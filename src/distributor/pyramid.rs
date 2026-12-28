@@ -41,20 +41,18 @@ impl ModelNames {
     }
 }
 
-pub fn default_driver(model: &str) -> &'static str {
+pub fn default_driver(model: &str) -> Option<&'static str> {
     if model.starts_with("gpt-") {
-        "codex"
+        Some("codex")
     } else if model.starts_with("claude-") {
-        "claudeAgent"
+        Some("claudeAgent")
     } else if model.starts_with("gemini-") {
-        "antigravity"
+        Some("antigravity")
+    } else if model.starts_with("grok-") {
+        Some("grok")
     } else {
-        "grok"
+        None
     }
-}
-
-pub fn known_family(model: &str) -> bool {
-    default_driver(model) != "grok" || model.starts_with("grok-")
 }
 
 fn is_effort(effort: &str) -> bool {

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::model::{Window, WindowKind};
-use super::pyramid::{default_driver, known_family};
+use super::pyramid::default_driver;
 use crate::t3;
 
 const SOURCE_TIMEOUT_SECONDS: u64 = 20;
@@ -41,7 +41,8 @@ pub struct Account {
 impl Account {
     pub fn offers(&self, model: &str) -> bool {
         let unlisted = !self.models_complete || self.models.is_empty();
-        self.models.iter().any(|slug| slug == model) || (unlisted && known_family(model))
+        self.models.iter().any(|slug| slug == model)
+            || (unlisted && default_driver(model).is_some())
     }
 
     pub fn forget_source_values(&mut self) {
@@ -332,7 +333,7 @@ pub fn apply_quota(accounts: &mut [Account], quota: &Value, now: DateTime<Utc>) 
 }
 
 pub fn charged_instance(accounts: &[Account], instance_id: &str, model: &str) -> String {
-    let harness_run = default_driver(model) == "codex"
+    let harness_run = default_driver(model) == Some("codex")
         && accounts
             .iter()
             .any(|account| account.instance_id == instance_id && account.driver == "claudeAgent");

@@ -307,7 +307,7 @@ Die Unit `systemd/claude-account-distributor.service` wird nicht von `install.sh
 | `t3Url` | nein | `http://127.0.0.1:3773` | Adresse des T3-Servers. |
 | `t3Bin` | nein | `~/.local/bin/t3` | T3-Programm. |
 | `effortDefaultsPath` | nein | keiner | JSON-Objekt Modell zu Effort, gilt, wenn die Rollendatei keinen nennt. Sonst `high`. |
-| `modelAliases` | nein | `{}` | Kurzname zu vollem Modellnamen, wie ihn die Rollendatei verwenden darf, auch als Schlüssel bei Effort und Anbieter. Ohne Eintrag bleibt ein Kurzname unbekannt und wird als nicht verfügbar geführt. |
+| `modelAliases` | nein | `{}` | Kurzname zu vollem Modellnamen, wie ihn die Rollendatei verwenden darf, auch als Schlüssel bei Effort und Anbieter. Ohne Eintrag bleibt ein Kurzname unbekannt und wird als nicht verfügbar geführt, auch ohne passendes Konto (`instanceId` ist dann `null`). |
 | `harnessPrefixes` | nein | `[]` | Namensanfänge von GPT-Modellen, die im Claude-Harness auf der Instanz `claudeAgent` laufen. |
 | `quotaSources` | nein | `[]` | Zusätzliche Quellen für Anbieter ohne Limits in T3, je `url` mit der vollen Adresse des `GET /quota`. |
 | `pollSeconds` | nein | `300` | Abstand der Abfragen in Sekunden. |

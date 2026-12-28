@@ -193,13 +193,27 @@ pub struct Pick {
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     pub model: String,
-    pub instance_id: String,
+    pub instance_id: Option<String>,
     pub phase: Phase,
     pub rank: Option<u32>,
     pub excluded: Option<Excluded>,
     pub used_percent: Option<f64>,
     #[serde(serialize_with = "iso_opt")]
     pub resets_at: Option<DateTime<Utc>>,
+}
+
+impl Candidate {
+    pub fn without_account(model: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            instance_id: None,
+            phase: Phase::Stale,
+            rank: None,
+            excluded: Some(Excluded::ModelNotAvailable),
+            used_percent: None,
+            resets_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
