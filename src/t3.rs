@@ -83,6 +83,47 @@ pub struct ClaudeAccount {
     pub checked_at: Option<DateTime<Utc>>,
     /// Hoechste Auslastung von Fuenf-Stunden- und Wochenfenster; `None` heisst unbekannt.
     pub used_percent: Option<f64>,
+    /// Modellbezogene Wochenfenster (`seven_day_<modell>`): sie sperren nur das eine Modell.
+    pub scoped: Vec<ScopedWindow>,
+}
+
+/// Ein modellbezogenes Wochenfenster. `key` ist der Modellname, wie T3 ihn in die Fenster-ID
+/// setzt: klein geschrieben, jede Folge von Nicht-Buchstaben und -Ziffern als `_`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopedWindow {
+    pub key: String,
+    pub used_percent: f64,
+}
+
+/// Schreibt einen Modellnamen so wie T3 in `scopedWindowId` (klein, Rest als `_`), ohne
+/// Unterstriche an den Raendern.
+fn model_key(name: &str) -> String {
+    let mut key = String::new();
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            key.push(ch);
+        } else if !key.ends_with('_') {
+            key.push('_');
+        }
+    }
+    key.trim_matches('_').to_owned()
+}
+
+impl ClaudeAccount {
+    /// Auslastung fuer ein Modell: die kontoweiten Fenster und jedes modellbezogene Fenster,
+    /// dessen Modellname als ganze Wortfolge im Modell steckt (`fable` in `claude-fable-5`).
+    /// Fenster anderer Modelle zaehlen nicht. `None` heisst unbekannt.
+    pub fn used_percent_for(&self, model: &str) -> Option<f64> {
+        let base = self.used_percent?;
+        let model = format!("_{}_", model_key(model));
+        Some(
+            self.scoped
+                .iter()
+                .filter(|window| model.contains(&format!("_{}_", window.key)))
+                .map(|window| window.used_percent)
+                .fold(base, f64::max),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -592,9 +633,14 @@ pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
     Ok(limited)
 }
 
-/// Die Fenster, die jeden Claude-Lauf sperren. Modellbezogene Wochenfenster zaehlen nicht:
-/// sie sperren nur das eine Modell.
+/// Die Fenster, die jeden Claude-Lauf sperren. Modellbezogene Wochenfenster (`seven_day_` plus
+/// Modellname) stehen in `ClaudeAccount::scoped` und sperren nur das eine Modell.
 const COUNTED_WINDOWS: [&str; 2] = ["five_hour", "seven_day"];
+const SCOPED_PREFIX: &str = "seven_day_";
+
+fn window_id(window: &Value) -> Option<&str> {
+    window.get("id").and_then(Value::as_str)
+}
 
 pub fn parse_claude_accounts(config: &Value) -> Result<Vec<ClaudeAccount>> {
     let providers = config
@@ -622,27 +668,37 @@ pub fn parse_claude_accounts(config: &Value) -> Result<Vec<ClaudeAccount>> {
                 _ => None,
             };
             let limits = provider.get("usageLimits");
-            let used_percent = limits
+            let windows = limits
                 .and_then(|limits| limits.get("windows"))
-                .and_then(Value::as_array)
-                .and_then(|windows| {
-                    windows
-                        .iter()
-                        .filter(|window| {
-                            window
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|id| COUNTED_WINDOWS.contains(&id))
-                        })
-                        .filter_map(|window| window.get("usedPercent")?.as_f64())
-                        .reduce(f64::max)
-                });
+                .and_then(Value::as_array);
+            let percent = |window: &Value| window.get("usedPercent")?.as_f64();
+            let used_percent = windows.and_then(|windows| {
+                windows
+                    .iter()
+                    .filter(|window| {
+                        window_id(window).is_some_and(|id| COUNTED_WINDOWS.contains(&id))
+                    })
+                    .filter_map(percent)
+                    .reduce(f64::max)
+            });
+            let scoped = windows
+                .into_iter()
+                .flatten()
+                .filter_map(|window| {
+                    let key = model_key(window_id(window)?.strip_prefix(SCOPED_PREFIX)?);
+                    (!key.is_empty()).then_some(ScopedWindow {
+                        key,
+                        used_percent: percent(window)?,
+                    })
+                })
+                .collect();
             Some(ClaudeAccount {
                 instance_id,
                 identity,
                 usable: enabled && ready && authenticated,
                 checked_at: limits.and_then(|limits| timestamp(limits, "checkedAt")),
                 used_percent,
+                scoped,
             })
         })
         .collect())
@@ -1027,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_accounts_count_only_the_windows_that_block_every_model() {
+    fn claude_accounts_split_account_wide_and_model_scoped_windows() {
         let config = json!({ "providers": [
             { "instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true,
               "status": "ready",
@@ -1045,10 +1101,78 @@ mod tests {
         };
         assert_eq!(accounts.len(), 2);
         assert_eq!(accounts[0].used_percent, Some(91.0));
+        assert_eq!(
+            accounts[0].scoped,
+            vec![ScopedWindow {
+                key: "fable".to_owned(),
+                used_percent: 100.0
+            }]
+        );
         assert_eq!(accounts[0].identity.as_deref(), Some("a@x.de|w"));
         assert!(accounts[0].usable);
         assert!(!accounts[1].usable);
         assert_eq!(accounts[1].used_percent, None);
         assert!(parse_claude_accounts(&json!({})).is_err());
+    }
+
+    fn scoped_account(base: Option<f64>, scoped: &[(&str, f64)]) -> ClaudeAccount {
+        ClaudeAccount {
+            instance_id: "a".to_owned(),
+            identity: None,
+            usable: true,
+            checked_at: None,
+            used_percent: base,
+            scoped: scoped
+                .iter()
+                .map(|(key, used)| ScopedWindow {
+                    key: (*key).to_owned(),
+                    used_percent: *used,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_full_model_window_blocks_only_its_own_model() {
+        let account = scoped_account(Some(10.0), &[("fable", 100.0)]);
+        assert_eq!(account.used_percent_for("claude-fable-5"), Some(100.0));
+        assert_eq!(account.used_percent_for("Claude Fable 5 [1m]"), Some(100.0));
+        assert_eq!(account.used_percent_for("claude-opus-5-6"), Some(10.0));
+        assert_eq!(account.used_percent_for("fabled"), Some(10.0));
+        assert_eq!(account.used_percent_for(""), Some(10.0));
+    }
+
+    #[test]
+    fn model_windows_match_whole_word_runs_and_never_lower_the_base() {
+        let account = scoped_account(Some(95.0), &[("opus_4_6", 20.0), ("sonnet", 50.0)]);
+        assert_eq!(account.used_percent_for("claude-opus-4-6"), Some(95.0));
+        let full = scoped_account(Some(5.0), &[("opus_4_6", 99.0)]);
+        assert_eq!(full.used_percent_for("claude-opus-4-6"), Some(99.0));
+        assert_eq!(full.used_percent_for("claude-opus-4-7"), Some(5.0));
+        assert_eq!(full.used_percent_for("claude-opus-4-60"), Some(5.0));
+        assert_eq!(
+            scoped_account(None, &[("fable", 100.0)]).used_percent_for("fable"),
+            None
+        );
+    }
+
+    #[test]
+    fn scoped_window_ids_follow_the_t3_slug_rule() {
+        let config = json!({ "providers": [
+            { "instanceId": "a", "driver": "claudeAgent", "enabled": true,
+              "usageLimits": { "windows": [
+                  { "id": "seven_day_opus_4_6", "usedPercent": 70 },
+                  { "id": "seven_day_", "usedPercent": 100 },
+                  { "id": "seven_day_sonnet" },
+                  { "id": "other", "usedPercent": 100 } ] } }
+        ]});
+        let Ok(accounts) = parse_claude_accounts(&config) else {
+            panic!("config must parse");
+        };
+        assert_eq!(accounts[0].used_percent, None);
+        assert_eq!(accounts[0].scoped.len(), 1);
+        assert_eq!(accounts[0].scoped[0].key, "opus_4_6");
+        assert_eq!(model_key("Opus 4.6"), "opus_4_6");
+        assert_eq!(model_key("  --Fable!! "), "fable");
     }
 }

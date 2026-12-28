@@ -57,17 +57,20 @@ pub fn failover_message() -> String {
     )
 }
 
-fn free(account: &ClaudeAccount, threshold: f64) -> bool {
+/// Frei heisst: benutzbar und fuer das Modell des Threads unter der Schwelle, auch im
+/// modellbezogenen Wochenfenster.
+fn free(account: &ClaudeAccount, model: &str, threshold: f64) -> bool {
     account.usable
         && account
-            .used_percent
+            .used_percent_for(model)
             .is_some_and(|percent| percent < threshold)
 }
 
 /// Waehlt die Instanz, auf der `thread` weiterlaeuft.
 ///
 /// 1. Die eigene Instanz, wenn ihr Account nach dem Scheitern frei gemeldet wurde, etwa weil
-///    der Swapper den Login getauscht hat oder das Fenster zurueckgesetzt wurde.
+///    der Swapper den Login getauscht hat oder das Fenster zurueckgesetzt wurde, und der
+///    Thread auf ihr nicht schon einmal fortgesetzt wurde und wieder gescheitert ist.
 /// 2. Sonst die Instanz mit dem freiesten *anderen* Account. Instanzen, auf denen der Thread
 ///    schon gescheitert ist, und Instanzen mit demselben Login scheiden aus.
 /// 3. `taken` haelt die Logins, die in diesem Durchlauf schon einen Thread bekommen haben:
@@ -82,7 +85,8 @@ pub fn choose(
     let source = accounts
         .iter()
         .find(|account| account.instance_id == thread.instance_id)?;
-    let recovered = free(source, threshold)
+    let recovered = free(source, &thread.model, threshold)
+        && !tried.contains_key(&source.instance_id)
         && matches!(
             (source.checked_at, thread.completed_at),
             (Some(checked), Some(failed)) if checked > failed
@@ -100,7 +104,7 @@ pub fn choose(
         .iter()
         .filter(|account| account.instance_id != source.instance_id)
         .filter(|account| !tried.contains_key(&account.instance_id))
-        .filter(|account| free(account, threshold))
+        .filter(|account| free(account, &thread.model, threshold))
         .filter(|account| {
             account
                 .identity
@@ -108,9 +112,9 @@ pub fn choose(
                 .is_some_and(|identity| identity != source_identity && !taken.contains(identity))
         })
         .min_by(|left, right| {
-            left.used_percent
+            left.used_percent_for(&thread.model)
                 .unwrap_or(f64::MAX)
-                .total_cmp(&right.used_percent.unwrap_or(f64::MAX))
+                .total_cmp(&right.used_percent_for(&thread.model).unwrap_or(f64::MAX))
         })
         .map(|account| account.instance_id.clone())
 }
@@ -122,6 +126,40 @@ fn within_window(thread: &LimitedThread, limit: &LimitCompact, now: DateTime<Utc
         let age = now.signed_duration_since(completed).num_seconds();
         (0..=window).contains(&age)
     })
+}
+
+/// Ob der Thread in den Bereich der Konfiguration faellt: ohne Bereich jeder, sonst nur mit
+/// einer der gelisteten Sitzungen (wie bei den anderen Automatiken).
+fn in_scope(sessions: &[String], limit: &LimitCompact) -> bool {
+    limit.scope_sessions.is_empty()
+        || sessions
+            .iter()
+            .any(|session| limit.scope_sessions.contains(session))
+}
+
+/// Der Zustand fuer den naechsten Versuch, oder `None`, wenn jetzt nichts zu tun ist.
+///
+/// Der Zaehler gehoert dem Thread, nicht dem Lauf: scheitert der fortgesetzte Lauf wieder, kommt
+/// eine neue Run-ID, aber `attempts` und `tried` bleiben erhalten. Beides verfaellt erst nach
+/// `TRIED_MEMORY_SECONDS` ohne Versuch.
+fn next_attempt(saved: Option<&Entry>, thread: &LimitedThread, now: u64) -> Option<Entry> {
+    let mut entry = saved.cloned().unwrap_or_default();
+    if now.saturating_sub(entry.last_at) >= TRIED_MEMORY_SECONDS {
+        entry.attempts = 0;
+    }
+    entry
+        .tried
+        .retain(|_, at| now.saturating_sub(*at) < TRIED_MEMORY_SECONDS);
+    if entry.run_id == thread.run_id {
+        if entry.done || now.saturating_sub(entry.last_at) < MIN_PASS_SPACING_SECONDS {
+            return None;
+        }
+    } else {
+        entry.run_id = thread.run_id.clone();
+        entry.message_id = uuid::Uuid::new_v4().to_string();
+        entry.done = false;
+    }
+    (entry.attempts < MAX_ATTEMPTS).then_some(entry)
 }
 
 impl App {
@@ -232,25 +270,14 @@ impl App {
         now: u64,
     ) -> Result<()> {
         let state = self.load_failover()?;
-        let mut entry = state.threads.get(&thread.id).cloned().unwrap_or_default();
-        if entry.run_id == thread.run_id {
-            if entry.done
-                || entry.attempts >= MAX_ATTEMPTS
-                || now.saturating_sub(entry.last_at) < MIN_PASS_SPACING_SECONDS
-            {
+        let Some(mut entry) = next_attempt(state.threads.get(&thread.id), thread, now) else {
+            return Ok(());
+        };
+        if !limit.scope_sessions.is_empty() {
+            let detail = rpc.thread_detail(&thread.id)?;
+            if !in_scope(&detail.native_session_ids, limit) {
                 return Ok(());
             }
-        } else {
-            entry
-                .tried
-                .retain(|_, at| now.saturating_sub(*at) < TRIED_MEMORY_SECONDS);
-            if !entry.run_id.is_empty() {
-                entry.tried.insert(thread.instance_id.clone(), now);
-            }
-            entry.run_id = thread.run_id.clone();
-            entry.message_id = uuid::Uuid::new_v4().to_string();
-            entry.done = false;
-            entry.attempts = 0;
         }
         let Some(target) = choose(thread, accounts, &entry.tried, limit.threshold, taken) else {
             return Ok(());
@@ -265,8 +292,20 @@ impl App {
         self.update_failover(|state| {
             state.threads.insert(thread.id.clone(), saved);
         })?;
-        rpc.continue_after_limit(thread, &target, &failover_message(), &entry.message_id)?;
+        if let Err(error) =
+            rpc.continue_after_limit(thread, &target, &failover_message(), &entry.message_id)
+        {
+            if t3::is_rejection(&error) {
+                entry.message_id = uuid::Uuid::new_v4().to_string();
+                let fresh = entry.clone();
+                self.update_failover(|state| {
+                    state.threads.insert(thread.id.clone(), fresh);
+                })?;
+            }
+            return Err(error);
+        }
         entry.done = true;
+        entry.tried.insert(thread.instance_id.clone(), now);
         let done = entry.clone();
         self.update_failover(|state| {
             state.threads.insert(thread.id.clone(), done);
@@ -290,6 +329,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::t3::ScopedWindow;
 
     fn account(id: &str, identity: &str, used: Option<f64>) -> ClaudeAccount {
         ClaudeAccount {
@@ -300,7 +340,16 @@ mod tests {
                 .ok()
                 .map(|time| time.with_timezone(&Utc)),
             used_percent: used,
+            scoped: Vec::new(),
         }
+    }
+
+    fn scoped(mut account: ClaudeAccount, key: &str, used: f64) -> ClaudeAccount {
+        account.scoped.push(ScopedWindow {
+            key: key.to_owned(),
+            used_percent: used,
+        });
+        account
     }
 
     fn thread(instance: &str) -> LimitedThread {
@@ -443,5 +492,142 @@ mod tests {
     #[test]
     fn the_message_carries_the_swappers_own_marker() {
         assert!(crate::limit::is_own_dispatch(&failover_message()));
+    }
+
+    fn recovered_source() -> ClaudeAccount {
+        let mut recovered = account("a", "a@x|w", Some(5.0));
+        recovered.checked_at = DateTime::parse_from_rfc3339("2026-12-28T10:30:00Z")
+            .ok()
+            .map(|time| time.with_timezone(&Utc));
+        recovered
+    }
+
+    #[test]
+    fn a_recovered_source_that_failed_again_is_not_sent_back() {
+        let accounts = [recovered_source(), account("b", "b@x|w", Some(1.0))];
+        assert_eq!(
+            pick(&thread("a"), &accounts, &["a"], &[]).as_deref(),
+            Some("b")
+        );
+        let alone = [recovered_source()];
+        assert_eq!(pick(&thread("a"), &alone, &[], &[]).as_deref(), Some("a"));
+        assert_eq!(pick(&thread("a"), &alone, &["a"], &[]), None);
+    }
+
+    #[test]
+    fn a_single_instance_never_hands_over() {
+        let alone = [account("a", "a@x|w", Some(100.0))];
+        assert_eq!(pick(&thread("a"), &alone, &[], &[]), None);
+    }
+
+    #[test]
+    fn a_full_window_of_the_threads_model_blocks_target_and_recovery() {
+        let accounts = [
+            account("a", "a@x|w", Some(100.0)),
+            scoped(account("b", "b@x|w", Some(10.0)), "opus_5_6", 100.0),
+            scoped(account("c", "c@x|w", Some(60.0)), "fable", 100.0),
+            account("d", "d@x|w", Some(90.0)),
+        ];
+        assert_eq!(
+            pick(&thread("a"), &accounts, &[], &[]).as_deref(),
+            Some("c")
+        );
+        let mut fable = thread("a");
+        fable.model = "claude-fable-5".to_owned();
+        assert_eq!(pick(&fable, &accounts, &[], &[]).as_deref(), Some("b"));
+        let source = scoped(recovered_source(), "fable", 100.0);
+        let only = [source, account("b", "b@x|w", Some(99.0))];
+        assert_eq!(pick(&fable, &only, &[], &[]), None);
+        assert_eq!(pick(&thread("a"), &only, &[], &[]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn the_first_failed_instance_is_remembered_so_no_thread_returns_to_it() {
+        // Erster Lauf scheitert auf a, der Thread geht auf b; die Quelle a steht danach in `tried`.
+        let tried: BTreeMap<String, u64> = [("a".to_owned(), 1_000)].into();
+        // Der fortgesetzte Lauf scheitert auf b, obwohl a inzwischen frei gemeldet ist.
+        let accounts = [
+            account("a", "a@x|w", Some(1.0)),
+            account("b", "b@x|w", Some(100.0)),
+            account("c", "c@x|w", Some(80.0)),
+        ];
+        let choice = choose(&thread("b"), &accounts, &tried, 97.0, &HashSet::new());
+        assert_eq!(choice.as_deref(), Some("c"));
+        let without_c = [accounts[0].clone(), accounts[1].clone()];
+        assert_eq!(
+            choose(&thread("b"), &without_c, &tried, 97.0, &HashSet::new()),
+            None
+        );
+    }
+
+    fn failed_again(run_id: &str) -> LimitedThread {
+        let mut again = thread("a");
+        again.run_id = run_id.to_owned();
+        again
+    }
+
+    #[test]
+    fn the_attempt_limit_holds_across_new_runs_of_the_same_thread() {
+        let mut saved: Option<Entry> = None;
+        let mut sent = 0;
+        for round in 0..10_u64 {
+            let run = failed_again(&format!("run-{round}"));
+            let now = 1_000 + round * 100;
+            let Some(mut entry) = next_attempt(saved.as_ref(), &run, now) else {
+                continue;
+            };
+            entry.attempts += 1;
+            entry.last_at = now;
+            entry.done = true;
+            entry.tried.insert("a".to_owned(), now);
+            sent += 1;
+            saved = Some(entry);
+        }
+        assert_eq!(sent, MAX_ATTEMPTS);
+        let held = saved.unwrap_or_default();
+        assert_eq!(held.attempts, MAX_ATTEMPTS);
+        assert!(next_attempt(Some(&held), &failed_again("run-new"), 2_000).is_none());
+        let later = held.last_at + TRIED_MEMORY_SECONDS;
+        let Some(fresh) = next_attempt(Some(&held), &failed_again("run-later"), later) else {
+            panic!("limit must lapse after the memory time");
+        };
+        assert_eq!(fresh.attempts, 0);
+        assert!(fresh.tried.is_empty());
+    }
+
+    #[test]
+    fn a_new_run_keeps_the_tried_instances_and_a_done_run_is_left_alone() {
+        let mut entry = Entry {
+            run_id: "run-1".to_owned(),
+            done: true,
+            attempts: 1,
+            last_at: 1_000,
+            ..Entry::default()
+        };
+        entry.tried.insert("a".to_owned(), 1_000);
+        assert!(next_attempt(Some(&entry), &failed_again("run-1"), 2_000).is_none());
+        let Some(next) = next_attempt(Some(&entry), &failed_again("run-2"), 2_000) else {
+            panic!("a new run needs a new attempt");
+        };
+        assert_eq!(next.attempts, 1);
+        assert!(next.tried.contains_key("a"));
+        assert!(!next.done);
+        assert_eq!(next.run_id, "run-2");
+        assert_ne!(next.message_id, entry.message_id);
+        entry.done = false;
+        assert!(next_attempt(Some(&entry), &failed_again("run-1"), 1_005).is_none());
+        assert!(next_attempt(Some(&entry), &failed_again("run-1"), 1_030).is_some());
+    }
+
+    #[test]
+    fn scope_limits_failover_to_the_listed_sessions() {
+        let mut limit = LimitCompact::default();
+        let sessions = vec!["s-1".to_owned()];
+        assert!(in_scope(&sessions, &limit));
+        assert!(in_scope(&[], &limit));
+        limit.scope_sessions = vec!["s-1".to_owned(), "s-2".to_owned()];
+        assert!(in_scope(&sessions, &limit));
+        assert!(!in_scope(&["other".to_owned()], &limit));
+        assert!(!in_scope(&[], &limit));
     }
 }

@@ -2047,6 +2047,15 @@ impl App {
                 limit.cache_ttl_minutes, limit.min_context_tokens
             ),
         }
+        if limit.failover {
+            println!(
+                "T3-Failover: an (am Limit gescheiterte Threads auf eine andere Claude-Instanz, \
+                 bis {} min nach dem Scheitern)",
+                limit.failover_window_minutes
+            );
+        } else {
+            println!("T3-Failover: aus");
+        }
         if let Ok(levels) = self.cached_levels() {
             let burn = self.pool_burn(&levels, unix_timestamp()?);
             println!("Prognose: {}", describe_forecast(&config, &levels, burn));
