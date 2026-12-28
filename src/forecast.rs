@@ -46,7 +46,7 @@ pub fn burn_per_minute<'a>(
         .fold((0.0, 0), |(grown, span), (more, longer)| {
             (grown + more, span.max(longer))
         });
-    (span >= MIN_SPAN_SECONDS && grown > 0.0).then(|| grown * 60.0 / span as f64)
+    (span >= MIN_SPAN_SECONDS && grown > 0.0).then_some(grown * 60.0 / span as f64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

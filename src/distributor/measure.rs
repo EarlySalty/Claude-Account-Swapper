@@ -84,7 +84,7 @@ fn window_cost(session: &[&Sample], weekly: &[&Sample]) -> Option<f64> {
             (grown >= MIN_SESSION_DELTA
                 && cost > 0.0
                 && same_window(start.resets_at, end.resets_at))
-            .then(|| cost * 100.0 / grown)
+            .then_some(cost * 100.0 / grown)
         })
         .collect();
     (costs.len() >= MIN_WINDOWS).then(|| median(costs))
@@ -103,7 +103,7 @@ fn agent_rate(session: &[&Sample]) -> Option<f64> {
             used += (pair[1].used_percent - pair[0].used_percent).max(0.0);
         }
     }
-    (hours >= MIN_AGENT_HOURS && used > 0.0).then(|| used / hours)
+    (hours >= MIN_AGENT_HOURS && used > 0.0).then_some(used / hours)
 }
 
 pub fn measure<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Measured {
