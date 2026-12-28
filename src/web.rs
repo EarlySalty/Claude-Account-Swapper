@@ -446,12 +446,16 @@ fn dispatch_post(
             Ok(message_response("Account-Grenzen wurden gespeichert."))
         }
         "/api/config" => {
-            let mut config: Config = read_json(request)?;
-            let saved = app.load_config();
-            config.limit_compact = saved.limit_compact;
-            config.usage_reserve = saved.usage_reserve;
-            config.switch_lead_seconds = saved.switch_lead_seconds;
-            app.write_config(&config).map_err(internal_error)?;
+            let input: Config = read_json(request)?;
+            app.update_config(|config| {
+                *config = Config {
+                    limit_compact: config.limit_compact.clone(),
+                    usage_reserve: config.usage_reserve,
+                    switch_lead_seconds: config.switch_lead_seconds,
+                    ..input
+                };
+            })
+            .map_err(internal_error)?;
             Ok(message_response(
                 "Automatik-Einstellungen wurden gespeichert.",
             ))

@@ -1628,6 +1628,12 @@ impl App {
             ));
             return Ok(());
         }
+        if let Err(error) = self.check_config_file() {
+            log_problem(&format!(
+                "--auto-switch wird nicht übernommen, die Einstellungen sind unlesbar: {error:#}"
+            ));
+            return Ok(());
+        }
         let keep_threshold = has_key("threshold");
         self.update_config(|config| {
             config.auto_switch = true;
@@ -1998,10 +2004,14 @@ impl App {
                 measured.five_hour.utilization,
                 measured.seven_day.utilization,
             ]);
-        projected[0].max(measured.five_hour.utilization) + reserve * 2.0
-            < profile.limits.five_hour.unwrap_or(threshold)
-            && projected[1].max(measured.seven_day.utilization) + reserve * 2.0
-                < profile.limits.seven_day.unwrap_or(threshold)
+        let five_hour = profile.limits.five_hour.unwrap_or(threshold);
+        let seven_day = profile.limits.seven_day.unwrap_or(threshold);
+        projected[0].max(measured.five_hour.utilization)
+            + config::effective_reserve(reserve, five_hour) * 2.0
+            < five_hour
+            && projected[1].max(measured.seven_day.utilization)
+                + config::effective_reserve(reserve, seven_day) * 2.0
+                < seven_day
     }
 
     fn predictive_switch(
@@ -2024,8 +2034,10 @@ impl App {
             measured.five_hour.utilization,
             measured.seven_day.utilization,
         ]);
-        if projected[0] + reserve < active.limits.five_hour.unwrap_or(threshold)
-            && projected[1] + reserve < active.limits.seven_day.unwrap_or(threshold)
+        let five_hour = active.limits.five_hour.unwrap_or(threshold);
+        let seven_day = active.limits.seven_day.unwrap_or(threshold);
+        if projected[0] + config::effective_reserve(reserve, five_hour) < five_hour
+            && projected[1] + config::effective_reserve(reserve, seven_day) < seven_day
         {
             return Ok(None);
         }
@@ -2868,6 +2880,12 @@ impl App {
 
     /// Aendert einzelne Einstellungen und laesst den Rest, wie er war.
     pub fn update_config(&self, change: impl FnOnce(&mut Config)) -> Result<Config> {
+        self.check_config_file().with_context(|| {
+            format!(
+                "Einstellungen wurden nicht geändert; bitte zuerst {} korrigieren",
+                self.config_path().display()
+            )
+        })?;
         let mut config = self.load_config();
         change(&mut config);
         self.write_config(&config)?;

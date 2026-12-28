@@ -3008,6 +3008,15 @@ fn settings_survive_a_restart_and_a_broken_file_falls_back_to_defaults() {
         String::from_utf8_lossy(&shown.stderr).contains("unlesbar"),
         "und das muss gemeldet werden"
     );
+    let changed = harness.run(&["config", "--ping", "on"]);
+    assert!(
+        !changed.status.success(),
+        "eine kaputte Datei darf nicht überschrieben werden"
+    );
+    assert_eq!(
+        fs::read_to_string(harness.store.join("config.json")).expect("Einstellungen"),
+        "kein json"
+    );
 }
 
 /// Der eigentliche Zweck des Pings: das Fenster startet mit der ersten Anfrage. Der Dienst

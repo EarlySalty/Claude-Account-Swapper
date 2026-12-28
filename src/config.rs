@@ -14,6 +14,10 @@ pub const DEFAULT_PING_PROMPT: &str = "Bist du da?";
 pub const DEFAULT_PING_MODEL: &str = "haiku";
 pub const DEFAULT_PING_TIMEOUT_MINUTES: u64 = 5;
 
+pub fn effective_reserve(configured: f64, limit: f64) -> f64 {
+    configured.min(limit / 3.0).max(0.0)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -84,6 +88,12 @@ impl Default for LimitCompact {
     }
 }
 
+impl LimitCompact {
+    pub fn effective_resume_below(&self) -> f64 {
+        self.resume_below.min(self.threshold)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -131,10 +141,8 @@ impl Config {
             "Zeitlimit des Pings muss größer als 0 sein"
         );
         anyhow::ensure!(
-            self.usage_reserve.is_finite()
-                && self.usage_reserve >= 0.0
-                && (self.usage_reserve == 0.0 || self.usage_reserve * 2.0 < self.threshold),
-            "Reserve muss kleiner als die halbe Schwelle sein"
+            (0.0..50.0).contains(&self.usage_reserve),
+            "Reserve muss zwischen 0 und unter 50 Prozentpunkten liegen"
         );
         anyhow::ensure!(
             self.switch_lead_seconds <= 3600,
@@ -142,7 +150,7 @@ impl Config {
         );
         let limit = &self.limit_compact;
         anyhow::ensure!(
-            limit.idle_compact_minutes < limit.cache_ttl_minutes,
+            limit.idle_compact_minutes == 0 || limit.idle_compact_minutes < limit.cache_ttl_minutes,
             "Ruhezeit fürs Kompaktieren muss unter dem Cache-Fenster liegen"
         );
         anyhow::ensure!(
@@ -150,8 +158,8 @@ impl Config {
             "Limit-Schwelle muss zwischen 0 und 100 liegen"
         );
         anyhow::ensure!(
-            limit.resume_below > 0.0 && limit.resume_below <= limit.threshold,
-            "Fortsetzen-Schwelle muss über 0 und höchstens bei der Limit-Schwelle liegen"
+            limit.resume_below > 0.0 && limit.resume_below <= 100.0,
+            "Fortsetzen-Schwelle muss über 0 und höchstens bei 100 liegen"
         );
         anyhow::ensure!(
             limit.compact_from > 0.0 && limit.compact_from <= 100.0,
@@ -241,10 +249,28 @@ mod tests {
         assert!(Config::parse(r#"{"ping":{"prompt":"  "}}"#).is_err());
         assert!(Config::parse(r#"{"ping":{"timeout_minutes":0}}"#).is_err());
         assert!(Config::parse("kein json").is_err());
-        assert!(Config::parse(r#"{"usage_reserve":49}"#).is_err());
+        assert!(Config::parse(r#"{"usage_reserve":50}"#).is_err());
         assert!(Config::parse(r#"{"usage_reserve":-1}"#).is_err());
         assert!(Config::parse(r#"{"switch_lead_seconds":3601}"#).is_err());
         assert!(Config::parse(r#"{"usage_reserve":0,"switch_lead_seconds":0}"#).is_ok());
+    }
+
+    #[test]
+    fn niedrige_schwellen_behalten_alle_einstellungen() {
+        for threshold in [0.0, 8.0, 10.0, 11.0, 98.0] {
+            let text = format!(r#"{{"auto_switch":true,"threshold":{threshold}}}"#);
+            let config = Config::parse(&text).expect("Einstellungen");
+            assert!(config.auto_switch);
+            assert_eq!(config.threshold, threshold);
+            assert!(effective_reserve(config.usage_reserve, threshold) * 2.0 <= threshold);
+        }
+        assert_eq!(effective_reserve(5.0, 98.0), 5.0);
+        assert_eq!(effective_reserve(5.0, 9.0), 3.0);
+        let paused = Config::parse(r#"{"limit_compact":{"enabled":true,"threshold":70}}"#)
+            .expect("Einstellungen");
+        assert!(paused.limit_compact.enabled);
+        assert_eq!(paused.limit_compact.effective_resume_below(), 70.0);
+        assert!(Config::parse(r#"{"limit_compact":{"cache_ttl_minutes":0}}"#).is_ok());
     }
 
     #[test]

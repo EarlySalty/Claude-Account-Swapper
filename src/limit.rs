@@ -859,7 +859,7 @@ fn hard_blocked(candidate: &Candidate, config: &Config) -> bool {
 
 fn fit(candidate: &Candidate, config: &Config) -> Fit {
     if !candidate.usage.is_free(config.threshold)
-        || candidate.usage.five_hour.utilization >= config.limit_compact.resume_below
+        || candidate.usage.five_hour.utilization >= config.limit_compact.effective_resume_below()
         || hard_blocked(candidate, config)
     {
         Fit::No
@@ -2021,7 +2021,7 @@ impl App {
             "Schwelle {:.0}%, fortsetzen unter {:.0}%, kompaktieren ab {:.0}% oder {} min vor \
              der Pause und ab {} Tokens, Cache-Fenster {} min, Ruhezeit {} min, hoechstens {} Threads",
             limit.threshold,
-            limit.resume_below,
+            limit.effective_resume_below(),
             limit.compact_from.min(limit.threshold),
             limit.compact_lead_minutes,
             limit.min_context_tokens,
