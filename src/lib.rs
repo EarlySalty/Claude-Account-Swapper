@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use wait_timeout::ChildExt;
 
 pub mod config;
+pub mod failover;
 pub mod forecast;
 pub mod idle_compact;
 pub mod jobs;
@@ -3574,6 +3575,7 @@ impl App {
         }
         self.subagent_compact_tick(spoken);
         self.idle_compact_tick(spoken);
+        self.failover_tick(spoken);
         switched?;
         if config.ping.enabled {
             match self.ping_idle_profiles(config, spoken) {

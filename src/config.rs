@@ -55,6 +55,10 @@ pub struct LimitCompact {
     pub idle_compact_minutes: u64,
     pub scope_sessions: Vec<String>,
     pub t3_url: String,
+    /// Am Limit gescheiterte T3-Threads auf einer anderen Claude-Instanz weiterlaufen lassen.
+    pub failover: bool,
+    /// So lange nach dem Scheitern wird ein Thread noch automatisch weitergefuehrt.
+    pub failover_window_minutes: u64,
 }
 
 impl Default for LimitCompact {
@@ -74,6 +78,8 @@ impl Default for LimitCompact {
             idle_compact_minutes: 0,
             scope_sessions: Vec::new(),
             t3_url: "http://127.0.0.1:3773".to_owned(),
+            failover: false,
+            failover_window_minutes: 30,
         }
     }
 }
@@ -152,6 +158,10 @@ impl Config {
             "Kompaktieren-Schwelle muss über 0 und höchstens bei 100 liegen"
         );
         anyhow::ensure!(
+            limit.failover_window_minutes > 0,
+            "Zeitfenster des T3-Failovers muss größer als 0 sein"
+        );
+        anyhow::ensure!(
             limit.t3_url.starts_with("http://"),
             "T3-Adresse muss mit http:// beginnen"
         );
@@ -177,7 +187,11 @@ impl Config {
                 0 => String::new(),
                 minutes => format!(", Kompaktieren nach {minutes} min Ruhe an"),
             }
-        )
+        ) + if self.limit_compact.failover {
+            ", T3-Failover an"
+        } else {
+            ""
+        }
     }
 
     fn describe_limit_compact(&self) -> String {

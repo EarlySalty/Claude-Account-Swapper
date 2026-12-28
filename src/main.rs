@@ -143,6 +143,12 @@ enum AccountCommand {
         after_subagent: Option<Switch>,
         #[arg(long)]
         idle_compact_minutes: Option<u64>,
+        /// Am Limit gescheiterte T3-Threads auf einer anderen Claude-Instanz fortsetzen
+        #[arg(long)]
+        failover: Option<Switch>,
+        /// So viele Minuten nach dem Scheitern wird ein Thread noch weitergefuehrt
+        #[arg(long)]
+        failover_window_minutes: Option<u64>,
     },
     /// Lokales Webmenü für den privaten Tailscale-Proxy starten
     Web {
@@ -314,6 +320,8 @@ fn run() -> Result<()> {
             scope_sessions,
             after_subagent,
             idle_compact_minutes,
+            failover,
+            failover_window_minutes,
         }) => {
             let unchanged = enabled.is_none()
                 && force.is_none()
@@ -323,7 +331,9 @@ fn run() -> Result<()> {
                 && min_context_tokens.is_none()
                 && scope_sessions.is_none()
                 && after_subagent.is_none()
-                && idle_compact_minutes.is_none();
+                && idle_compact_minutes.is_none()
+                && failover.is_none()
+                && failover_window_minutes.is_none();
             if !unchanged {
                 app.update_config(|config| {
                     let limit = &mut config.limit_compact;
@@ -350,6 +360,12 @@ fn run() -> Result<()> {
                     }
                     if let Some(value) = idle_compact_minutes {
                         limit.idle_compact_minutes = value;
+                    }
+                    if let Some(value) = failover {
+                        limit.failover = value.is_on();
+                    }
+                    if let Some(value) = failover_window_minutes {
+                        limit.failover_window_minutes = value;
                     }
                     if let Some(value) = scope_sessions {
                         limit.scope_sessions =

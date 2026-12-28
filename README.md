@@ -230,6 +230,16 @@ Mit `claude-account limit-compact --after-subagent on` merkt sich der Hook, wenn
 
 Mit `claude-account limit-compact --idle-compact-minutes 30` kompaktiert der Hintergrunddienst jeden offenen T3-Thread mit Claude-Modell, der seit mindestens 30 Minuten ruht, solange er noch im Cache-Fenster liegt (Standard 55 Minuten) und mindestens `--min-context-tokens` im Kontext hat. Erledigte (settled), laufende und Threads mit wartender Nachricht bleiben unberuehrt. Je Minute sind es hoechstens `max_compactions` Threads. Ein geprueft zu kleiner Thread wird erst wieder angesehen, wenn er erneut gelaufen ist. `0` schaltet es ab (Standard), der Wert muss unter dem Cache-Fenster liegen; `--scope-session` grenzt es ein, waehrend einer Limit-Pause ruht es.
 
+### Weiterlaufen auf einem anderen T3-Account
+
+Hat T3 mehrere Claude-Instanzen mit verschiedenen Logins (Einstellungen → Provider, je Instanz ein eigenes `homePath`), scheitert ein Thread bei vollem Limit seines Accounts mitten in der Aufgabe. T3 selbst parkt ihn dann bis zum Reset oder wartet auf den Wechsel von Hand. Mit `claude-account limit-compact --failover on` setzt der Hintergrunddienst so einen Thread sofort auf der Instanz mit dem freiesten anderen Login fort. Er schickt dieselbe Nachricht wie der Modellwaehler von T3 (`message.dispatch` mit anderer `modelSelection`, fortgesetzt vom gescheiterten Lauf); die Uebergabe plant T3 selbst.
+
+- Gemessen wird mit dem, was T3 je Instanz veroeffentlicht (Fuenf-Stunden- und Wochenfenster, ab `--threshold`, Standard 97 %), nicht mit den Tokens des Swappers. So geraten sich der Login in einem eigenen `homePath` und die Profile des Swappers nicht ins Gehege.
+- Instanzen mit demselben Login (gleiche E-Mail und Workspace) teilen ein Kontingent; zwischen ihnen wird nie gewechselt. Bleibt die eigene Instanz nach dem Scheitern frei gemeldet (der Swapper hat den Login getauscht oder das Fenster ist zurueck), laeuft der Thread dort weiter.
+- Nur Threads, die in den letzten `--failover-window-minutes` (Standard 30) gescheitert sind, nichts Offenes erwarten und nicht erledigt sind. Pro Durchlauf bekommt jeder Login hoechstens einen Thread, damit ein Schub nicht ein Konto in Minuten leert; ein Thread geht nie zurueck auf eine Instanz, auf der er gerade gescheitert ist. Hoechstens drei Versuche je Lauf.
+- Standard ist aus. Jede Entscheidung steht einmal im Journal (`T3-Failover: ...`).
+
+
 ### Das Fenster von selbst eroeffnen
 
 Das Fuenf-Stunden-Fenster beginnt nicht mit dem Reset, sondern mit der ersten Anfrage danach. Wer erst Stunden spaeter wieder etwas tippt, verschiebt seine ganzen fuenf Stunden nach hinten. Der Fenster-Ping nimmt das ab:

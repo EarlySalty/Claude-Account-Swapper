@@ -62,6 +62,29 @@ pub struct ThreadDetail {
     pub message_ids: Vec<String>,
 }
 
+/// Ein Thread, dessen letzter Lauf am Nutzungslimit seines Accounts gescheitert ist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitedThread {
+    pub id: String,
+    pub instance_id: String,
+    pub model: String,
+    pub options: Option<Value>,
+    pub run_id: String,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Ein Claude-Account, wie T3 ihn je Provider-Instanz veroeffentlicht.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeAccount {
+    pub instance_id: String,
+    /// E-Mail und Workspace: gleiche Kennung heisst gleiches Kontingent.
+    pub identity: Option<String>,
+    pub usable: bool,
+    pub checked_at: Option<DateTime<Utc>>,
+    /// Hoechste Auslastung von Fuenf-Stunden- und Wochenfenster; `None` heisst unbekannt.
+    pub used_percent: Option<f64>,
+}
+
 #[derive(Debug)]
 pub struct Rejected(String);
 
@@ -99,7 +122,7 @@ impl Client {
         }
     }
 
-    pub fn claude_threads(&self) -> Result<Vec<ThreadSummary>> {
+    fn shell(&self) -> Result<Value> {
         let body = self.authorized(|token| {
             let mut response = self
                 .agent
@@ -117,8 +140,17 @@ impl Client {
                 .context("T3-Antwort nicht lesbar")?;
             Ok((status, body))
         })?;
-        let value: Value = serde_json::from_str(&body).context("T3 lieferte kein JSON")?;
-        parse_shell(&value)
+        serde_json::from_str(&body).context("T3 lieferte kein JSON")
+    }
+
+    pub fn claude_threads(&self) -> Result<Vec<ThreadSummary>> {
+        parse_shell(&self.shell()?)
+    }
+
+    /// Threads, deren letzter Lauf am Nutzungslimit gescheitert ist und die noch niemand
+    /// angefasst hat.
+    pub fn limited_threads(&self) -> Result<Vec<LimitedThread>> {
+        parse_limited(&self.shell()?)
     }
 
     pub fn connect(&self) -> Result<Rpc> {
@@ -387,6 +419,46 @@ impl Rpc {
         )
         .map(|_| ())
     }
+
+    pub fn claude_accounts(&mut self) -> Result<Vec<ClaudeAccount>> {
+        let config = self.call("server.getConfig", json!({}))?;
+        parse_claude_accounts(&config)
+    }
+
+    /// Setzt einen am Limit gescheiterten Lauf fort, bei Bedarf auf einer anderen Instanz.
+    /// T3 wechselt die Instanz selbst, wie beim Wechsel von Hand im Modellwaehler.
+    pub fn continue_after_limit(
+        &mut self,
+        thread: &LimitedThread,
+        target_instance: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        let mut command = json!({
+            "type": "message.dispatch",
+            "createdBy": "system",
+            "creationSource": "server",
+            "commandId": format!("limit-failover:{message_id}"),
+            "threadId": thread.id,
+            "messageId": message_id,
+            "text": text,
+            "attachments": [],
+            "manualContinuationOfRunId": thread.run_id,
+            "dispatchMode": { "type": "start_immediately" },
+        });
+        if target_instance != thread.instance_id {
+            let mut selection = json!({
+                "instanceId": target_instance,
+                "model": thread.model,
+            });
+            if let Some(options) = &thread.options {
+                selection["options"] = options.clone();
+            }
+            command["modelSelection"] = selection;
+        }
+        self.call("orchestration.dispatchCommand", command)
+            .map(|_| ())
+    }
 }
 
 fn exit_value(frame: &Value, id: &str) -> Result<Option<Value>> {
@@ -466,6 +538,114 @@ pub fn parse_shell(value: &Value) -> Result<Vec<ThreadSummary>> {
             })
         })
         .collect()
+}
+
+pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
+    let threads = value
+        .get("threads")
+        .and_then(Value::as_array)
+        .context("T3-Uebersicht ohne Thread-Liste")?;
+    let text =
+        |thread: &Value, field: &str| thread.get(field).and_then(Value::as_str).map(str::to_owned);
+    let mut limited = Vec::new();
+    for thread in threads {
+        let failed = thread.get("status").and_then(Value::as_str) == Some("failed")
+            && thread.get("lastErrorClass").and_then(Value::as_str) == Some("usage_limit");
+        let untouched = thread.get("archivedAt").is_none_or(Value::is_null)
+            && thread.get("deletedAt").is_none_or(Value::is_null)
+            && thread.get("activeRunId").is_none_or(Value::is_null)
+            && thread
+                .get("pendingRuntimeRequest")
+                .is_none_or(Value::is_null)
+            && !is_settled(thread);
+        if !failed || !untouched {
+            continue;
+        }
+        let (Some(id), Some(run_id), Some(selection)) = (
+            text(thread, "id"),
+            text(thread, "latestRunId"),
+            thread.get("modelSelection"),
+        ) else {
+            continue;
+        };
+        let (Some(instance_id), Some(model)) = (
+            selection
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            selection
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ) else {
+            continue;
+        };
+        limited.push(LimitedThread {
+            id,
+            instance_id,
+            model,
+            options: selection.get("options").filter(|o| !o.is_null()).cloned(),
+            run_id,
+            completed_at: timestamp(thread, "latestRunCompletedAt"),
+        });
+    }
+    Ok(limited)
+}
+
+/// Die Fenster, die jeden Claude-Lauf sperren. Modellbezogene Wochenfenster zaehlen nicht:
+/// sie sperren nur das eine Modell.
+const COUNTED_WINDOWS: [&str; 2] = ["five_hour", "seven_day"];
+
+pub fn parse_claude_accounts(config: &Value) -> Result<Vec<ClaudeAccount>> {
+    let providers = config
+        .get("providers")
+        .and_then(Value::as_array)
+        .context("T3-Konfiguration ohne Provider-Liste")?;
+    Ok(providers
+        .iter()
+        .filter(|provider| provider.get("driver").and_then(Value::as_str) == Some("claudeAgent"))
+        .filter_map(|provider| {
+            let instance_id = provider.get("instanceId")?.as_str()?.to_owned();
+            let enabled = provider.get("enabled").and_then(Value::as_bool) == Some(true);
+            let ready = provider.get("status").and_then(Value::as_str) == Some("ready");
+            let authenticated =
+                provider.pointer("/auth/status").and_then(Value::as_str) == Some("authenticated");
+            let identity = match (
+                provider.pointer("/auth/email").and_then(Value::as_str),
+                provider
+                    .pointer("/auth/workspaceId")
+                    .and_then(Value::as_str),
+            ) {
+                (Some(email), workspace) => {
+                    Some(format!("{email}|{}", workspace.unwrap_or_default()))
+                }
+                _ => None,
+            };
+            let limits = provider.get("usageLimits");
+            let used_percent = limits
+                .and_then(|limits| limits.get("windows"))
+                .and_then(Value::as_array)
+                .and_then(|windows| {
+                    windows
+                        .iter()
+                        .filter(|window| {
+                            window
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| COUNTED_WINDOWS.contains(&id))
+                        })
+                        .filter_map(|window| window.get("usedPercent")?.as_f64())
+                        .reduce(f64::max)
+                });
+            Some(ClaudeAccount {
+                instance_id,
+                identity,
+                usable: enabled && ready && authenticated,
+                checked_at: limits.and_then(|limits| timestamp(limits, "checkedAt")),
+                used_percent,
+            })
+        })
+        .collect())
 }
 
 fn by_ordinal(items: &[Value]) -> Vec<&Value> {
@@ -807,5 +987,68 @@ mod tests {
         assert!(threads[0].busy);
         assert!(!threads[1].busy);
         assert!(threads[1].last_run_completed_at.is_some());
+    }
+
+    #[test]
+    fn limited_threads_need_a_failed_usage_limit_run_nobody_touched() {
+        let limited = json!({
+            "id": "a", "status": "failed", "lastErrorClass": "usage_limit",
+            "latestRunId": "run-1", "latestRunCompletedAt": "2026-12-28T10:00:00Z",
+            "modelSelection": { "instanceId": "claudeAgent", "model": "claude-opus-5-6",
+                "options": [{ "id": "effort", "value": "high" }] }
+        });
+        let with = |patch: Value| {
+            let mut thread = limited.clone();
+            for (key, value) in patch.as_object().into_iter().flatten() {
+                thread[key] = value.clone();
+            }
+            thread
+        };
+        let value = json!({ "threads": [
+            limited.clone(),
+            with(json!({ "id": "b", "status": "completed" })),
+            with(json!({ "id": "c", "lastErrorClass": "provider_error" })),
+            with(json!({ "id": "d", "settledOverride": "settled" })),
+            with(json!({ "id": "e", "activeRunId": "run-2" })),
+            with(json!({ "id": "f", "archivedAt": "2026-12-01T00:00:00Z" })),
+            with(json!({ "id": "g", "pendingRuntimeRequest": { "id": "x" } })),
+            with(json!({ "id": "h", "latestRunId": null })),
+        ]});
+        let Ok(found) = parse_limited(&value) else {
+            panic!("shell must parse");
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "a");
+        assert_eq!(found[0].run_id, "run-1");
+        assert_eq!(found[0].model, "claude-opus-5-6");
+        assert!(found[0].options.is_some());
+        assert!(found[0].completed_at.is_some());
+        assert!(parse_limited(&json!({})).is_err());
+    }
+
+    #[test]
+    fn claude_accounts_count_only_the_windows_that_block_every_model() {
+        let config = json!({ "providers": [
+            { "instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true,
+              "status": "ready",
+              "auth": { "status": "authenticated", "email": "a@x.de", "workspaceId": "w" },
+              "usageLimits": { "checkedAt": "2026-12-28T10:00:00Z", "windows": [
+                  { "id": "seven_day", "usedPercent": 91 },
+                  { "id": "five_hour", "usedPercent": 40 },
+                  { "id": "seven_day_fable", "usedPercent": 100 } ] } },
+            { "instanceId": "second", "driver": "claudeAgent", "enabled": true,
+              "status": "ready", "auth": { "status": "unauthenticated" } },
+            { "instanceId": "codex", "driver": "codex", "enabled": true }
+        ]});
+        let Ok(accounts) = parse_claude_accounts(&config) else {
+            panic!("config must parse");
+        };
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].used_percent, Some(91.0));
+        assert_eq!(accounts[0].identity.as_deref(), Some("a@x.de|w"));
+        assert!(accounts[0].usable);
+        assert!(!accounts[1].usable);
+        assert_eq!(accounts[1].used_percent, None);
+        assert!(parse_claude_accounts(&json!({})).is_err());
     }
 }
