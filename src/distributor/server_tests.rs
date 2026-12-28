@@ -11,6 +11,7 @@ use chrono::{Duration, SecondsFormat};
 
 use super::*;
 use crate::distributor::engine::Setup;
+use crate::distributor::pyramid::ModelNames;
 use crate::distributor::sources::Sources;
 use crate::distributor::store::Store;
 
@@ -83,6 +84,10 @@ fn setup(dir: &Path, quota_urls: Vec<String>) -> Setup {
     Setup {
         pyramid_path,
         effort_defaults_path: None,
+        names: ModelNames {
+            harness_prefixes: vec!["gpt-h-".to_owned()],
+            ..ModelNames::default()
+        },
         quota_urls,
         state_path: dir.join("settings.json"),
         switcher_store: dir.to_path_buf(),
@@ -290,7 +295,7 @@ fn provider(instance: &str, driver: &str, used: f64, reset: DateTime<Utc>) -> Va
     json!({
         "instanceId": instance, "driver": driver, "enabled": true, "status": "ready",
         "auth": {"status": "authenticated", "label": "Claude Max 5x Subscription"},
-        "models": [{"slug": "claude-test-1"}, {"slug": "gpt-6-test"}],
+        "models": [{"slug": "claude-test-1"}, {"slug": "gpt-h-test"}],
         "usageLimits": {"checkedAt": stamp(Utc::now()), "windows": [
             {"id": "seven_day", "kind": "weekly", "usedPercent": used, "resetsAt": stamp(reset)}
         ]}
@@ -334,7 +339,7 @@ fn a_pin_names_only_the_provider_and_the_rule_picks_the_account() {
 #[test]
 fn a_harness_model_never_takes_the_claude_quota() {
     let reset = times().1;
-    let roles = r#"{"version":1,"rollen":{"build":{"modelle":["gpt-6-test"]}}}"#;
+    let roles = r#"{"version":1,"rollen":{"build":{"modelle":["gpt-h-test"]}}}"#;
     let claude = provider("claudeAgent", "claudeAgent", 10.0, reset);
     let alone = picked(vec![claude.clone()], roles);
     assert_eq!(alone["pick"]["instanceId"], "claudeAgent");
@@ -345,6 +350,21 @@ fn a_harness_model_never_takes_the_claude_quota() {
     let measured = picked(vec![claude, codex], roles);
     assert_eq!(measured["candidates"][0]["instanceId"], "claudeAgent");
     assert_eq!(measured["candidates"][0]["usedPercent"], 40.0);
+}
+
+#[test]
+fn a_gpt_model_without_a_harness_prefix_stays_on_codex() {
+    let reset = times().1;
+    let roles = r#"{"version":1,"rollen":{"build":{"modelle":["gpt-plain-test"]}},
+        "modell_provider":{"gpt-plain-test":"claudeAgent"}}"#;
+    let claude = provider("claudeAgent", "claudeAgent", 10.0, reset);
+    let alone = picked(vec![claude.clone()], roles);
+    assert_eq!(alone["pick"], Value::Null);
+    assert_eq!(alone["candidates"].as_array().unwrap().len(), 0);
+    let codex = provider("codex", "codex", 40.0, reset);
+    let both = picked(vec![claude, codex], roles);
+    assert_eq!(both["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(both["candidates"][0]["instanceId"], "codex");
 }
 
 #[test]

@@ -5,27 +5,26 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 pub const HARNESS_INSTANCE: &str = "claudeAgent";
-const HARNESS_PREFIXES: [&str; 2] = ["gpt-6-", "gpt-6."];
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 const DEFAULT_EFFORT: &str = "high";
-const ALIASES: [(&str, &str); 10] = [
-    ("astra", "gpt-6-astra"),
-    ("luna", "gpt-6-luna"),
-    ("sol", "gpt-6.1-sol"),
-    ("opus55", "claude-opus-5-5"),
-    ("grok", "grok-4.6"),
-    ("glm", "glm-5.3-flash"),
-    ("glm-token", "glm-5.3-flash-token"),
-    ("glm53", "glm-5.3"),
-    ("glm-x", "glm-5.3-flash-x"),
-    ("fable", "claude-fable-5-1"),
-];
+#[derive(Default)]
+pub struct ModelNames {
+    pub aliases: HashMap<String, String>,
+    pub harness_prefixes: Vec<String>,
+}
 
-pub fn resolve_alias(model: &str) -> &str {
-    ALIASES
-        .iter()
-        .find(|(alias, _)| *alias == model)
-        .map_or(model, |(_, full)| full)
+impl ModelNames {
+    pub fn is_complete(&self) -> bool {
+        self.aliases
+            .iter()
+            .flat_map(|(alias, full)| [alias, full])
+            .chain(&self.harness_prefixes)
+            .all(|name| !name.trim().is_empty())
+    }
+
+    fn resolve<'a>(&'a self, model: &'a str) -> &'a str {
+        self.aliases.get(model).map_or(model, String::as_str)
+    }
 }
 
 pub fn default_driver(model: &str) -> &'static str {
@@ -40,19 +39,14 @@ pub fn default_driver(model: &str) -> &'static str {
     }
 }
 
-pub fn runs_in_harness(model: &str) -> bool {
-    HARNESS_PREFIXES
-        .iter()
-        .any(|prefix| model.starts_with(prefix))
-}
-
-pub struct Pyramid {
+pub struct Pyramid<'a> {
+    names: &'a ModelNames,
     value: Value,
     defaults: HashMap<String, String>,
 }
 
-impl Pyramid {
-    pub fn read(path: &Path, defaults_path: Option<&Path>) -> Result<Self> {
+impl<'a> Pyramid<'a> {
+    pub fn read(path: &Path, defaults_path: Option<&Path>, names: &'a ModelNames) -> Result<Self> {
         let text = std::fs::read_to_string(path).context("pyramid file is not readable")?;
         let value: Value = serde_json::from_str(&text).context("pyramid file is not valid JSON")?;
         ensure!(
@@ -70,7 +64,11 @@ impl Pyramid {
             }
             None => HashMap::new(),
         };
-        Ok(Self { value, defaults })
+        Ok(Self {
+            names,
+            value,
+            defaults,
+        })
     }
 
     pub fn models(&self, role: &str) -> Option<Vec<String>> {
@@ -79,9 +77,16 @@ impl Pyramid {
         Some(
             list.iter()
                 .filter_map(Value::as_str)
-                .map(|model| resolve_alias(model).to_owned())
+                .map(|model| self.names.resolve(model).to_owned())
                 .collect(),
         )
+    }
+
+    pub fn runs_in_harness(&self, model: &str) -> bool {
+        self.names
+            .harness_prefixes
+            .iter()
+            .any(|prefix| model.starts_with(prefix))
     }
 
     pub fn provider_hint(&self, role: &str, model: &str) -> Option<&str> {
@@ -126,27 +131,35 @@ impl Pyramid {
 mod tests {
     use super::*;
 
-    fn pyramid(json: &str) -> Pyramid {
+    fn pyramid(json: &str, names: &'static ModelNames) -> Pyramid<'static> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pyramid.json");
         std::fs::write(&path, json).unwrap();
-        Pyramid::read(&path, None).unwrap()
+        Pyramid::read(&path, None, names).unwrap()
+    }
+
+    fn names() -> &'static ModelNames {
+        Box::leak(Box::new(ModelNames {
+            aliases: HashMap::from([("short".to_owned(), "claude-y".to_owned())]),
+            harness_prefixes: vec!["gpt-h-".to_owned()],
+        }))
     }
 
     #[test]
     fn roles_resolve_aliases_and_effort_follows_the_launcher_order() {
         let pyramid = pyramid(
-            r#"{"version":1,"rollen":{"build":{"modelle":["sol","claude-x"]}},
-            "modell_effort":{"claude-x":"medium","gpt-6.1-sol":"low"},
+            r#"{"version":1,"rollen":{"build":{"modelle":["short","claude-x"]}},
+            "modell_effort":{"claude-x":"medium","claude-y":"low"},
             "rollen_effort":{"build":{"claude-x":"xhigh"}}}"#,
+            names(),
         );
-        assert_eq!(
-            pyramid.models("build").unwrap(),
-            ["gpt-6.1-sol", "claude-x"]
-        );
+        assert_eq!(pyramid.models("build").unwrap(), ["claude-y", "claude-x"]);
         assert_eq!(pyramid.effort("build", "claude-x"), "xhigh");
         assert_eq!(pyramid.effort("other", "claude-x"), "medium");
         assert_eq!(pyramid.effort("build", "unlisted"), "high");
+        assert_eq!(pyramid.effort("build", "claude-y"), "low");
+        assert!(pyramid.runs_in_harness("gpt-h-1"));
+        assert!(!pyramid.runs_in_harness("gpt-other"));
         assert!(pyramid.models("unknown").is_none());
     }
 
@@ -155,6 +168,7 @@ mod tests {
         let pyramid = pyramid(
             r#"{"version":1,"rollen":{},"modell_provider":{"m":"a"},
             "rollen_provider":{"build":{"m":"b"}}}"#,
+            names(),
         );
         assert_eq!(pyramid.provider_hint("build", "m"), Some("b"));
         assert_eq!(pyramid.provider_hint("other", "m"), Some("a"));
@@ -165,6 +179,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pyramid.json");
         std::fs::write(&path, r#"{"rollen":{}}"#).unwrap();
-        assert!(Pyramid::read(&path, None).is_err());
+        assert!(Pyramid::read(&path, None, names()).is_err());
+    }
+
+    #[test]
+    fn a_blank_name_makes_the_model_names_incomplete() {
+        assert!(ModelNames::default().is_complete());
+        assert!(names().is_complete());
+        let blank_prefix = ModelNames {
+            harness_prefixes: vec![String::new()],
+            ..ModelNames::default()
+        };
+        assert!(!blank_prefix.is_complete());
+        let blank_target = ModelNames {
+            aliases: HashMap::from([("short".to_owned(), " ".to_owned())]),
+            ..ModelNames::default()
+        };
+        assert!(!blank_target.is_complete());
     }
 }

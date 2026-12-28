@@ -7,6 +7,7 @@ mod server;
 mod sources;
 mod store;
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -15,10 +16,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
 use self::engine::{Engine, Setup};
+use self::pyramid::ModelNames;
 use self::sources::LiveSources;
 use self::store::Store;
 use crate::{t3, web};
@@ -42,6 +44,10 @@ struct Config {
     t3_url: Option<String>,
     t3_bin: Option<String>,
     effort_defaults_path: Option<String>,
+    #[serde(default)]
+    model_aliases: HashMap<String, String>,
+    #[serde(default)]
+    harness_prefixes: Vec<String>,
     #[serde(default)]
     quota_sources: Vec<QuotaSource>,
     poll_seconds: Option<u64>,
@@ -73,6 +79,17 @@ pub fn default_socket() -> PathBuf {
 
 pub fn run(switcher_store: &Path, socket: &Path, config: &Path) -> Result<()> {
     let config = read_config(config)?;
+    let names = ModelNames {
+        aliases: config.model_aliases,
+        harness_prefixes: config.harness_prefixes,
+    };
+    ensure!(
+        names.is_complete(),
+        "Konfiguration ungültig: modelAliases und harnessPrefixes dürfen keine leeren Einträge enthalten"
+    );
+    if names.harness_prefixes.is_empty() {
+        eprintln!("harnessPrefixes is empty: harness models are assigned to the Codex accounts");
+    }
     let store = Store::new(&config.database_url)?;
     let client = t3::Client::new(
         config.t3_url.as_deref().unwrap_or(DEFAULT_T3_URL),
@@ -87,6 +104,7 @@ pub fn run(switcher_store: &Path, socket: &Path, config: &Path) -> Result<()> {
     let setup = Setup {
         pyramid_path: expand(&config.pyramid_path),
         effort_defaults_path: config.effort_defaults_path.as_deref().map(expand),
+        names,
         quota_urls: config.quota_sources.into_iter().map(|s| s.url).collect(),
         state_path: config
             .state_path

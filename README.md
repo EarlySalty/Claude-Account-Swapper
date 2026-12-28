@@ -283,6 +283,40 @@ Kennt Claude die Kontodaten noch nicht — der Zustand direkt nach einem Wechsel
 
 Ausschalten: `systemctl --user disable --now claude-account-sync.service`. Ohne den Dienst bleibt der manuelle Weg `claude-account sync` nach jeder laengeren Sitzung.
 
+## Verteiler (Account-Auswahl, Schattenmodus)
+
+`claude-account distributor --socket <pfad> --config <pfad>` liest alle fünf Minuten die Kontingente der in T3 eingerichteten Accounts und beantwortet über einen Unix-Socket, welches Modell auf welchem Account als Nächstes liefe. Er läuft nur im Schattenmodus: Er startet nichts und ändert am Wechsel bei vollem Limit nichts.
+
+Die Unit `systemd/claude-account-distributor.service` wird nicht von `install.sh` eingerichtet. Zum Einrichten `__BINARY__` durch den Pfad zu `claude-account` ersetzen, die Datei nach `~/.config/systemd/user/` legen und mit `systemctl --user enable --now claude-account-distributor.service` starten. Die Unit erwartet die Konfiguration unter `~/.claude-account-distributor/config.json`. Die Datei enthält die Datenbank-URL, also auf Modus `0600` setzen.
+
+```json
+{
+  "databaseUrl": "postgres://verteiler:PASSWORT@127.0.0.1:5432/verteiler",
+  "pyramidPath": "~/pyramide.json",
+  "modelAliases": { "kurz": "claude-example-1" },
+  "harnessPrefixes": ["gpt-example-"],
+  "quotaSources": [{ "url": "http://127.0.0.1:8080/quota" }],
+  "pollSeconds": 300
+}
+```
+
+| Feld | Pflicht | Standard | Bedeutung |
+|---|---|---|---|
+| `databaseUrl` | ja | | Postgres-URL, Verbindung ohne TLS. Der Dienst legt das Schema `verteiler` selbst an und braucht dafür `CREATE` auf der Datenbank. |
+| `pyramidPath` | ja | | JSON-Datei mit den Rollen und ihren Modellen, wird bei jeder Auswahl neu gelesen. |
+| `t3Url` | nein | `http://127.0.0.1:3773` | Adresse des T3-Servers. |
+| `t3Bin` | nein | `~/.local/bin/t3` | T3-Programm. |
+| `effortDefaultsPath` | nein | keiner | JSON-Objekt Modell zu Effort, gilt, wenn die Rollendatei keinen nennt. Sonst `high`. |
+| `modelAliases` | nein | `{}` | Kurzname zu vollem Modellnamen, wie ihn die Rollendatei verwenden darf. Ohne Eintrag bleibt ein Kurzname unbekannt und wird als nicht verfügbar geführt. |
+| `harnessPrefixes` | nein | `[]` | Namensanfänge von GPT-Modellen, die im Claude-Harness auf der Instanz `claudeAgent` laufen. |
+| `quotaSources` | nein | `[]` | Zusätzliche Quellen für Anbieter ohne Limits in T3, je `url` mit der vollen Adresse des `GET /quota`. |
+| `pollSeconds` | nein | `300` | Abstand der Abfragen in Sekunden. |
+| `statePath` | nein | `settings.json` neben dem Socket | Zwischenspeicher der Account-Einstellungen. |
+
+`~/` wird in `pyramidPath`, `t3Bin`, `effortDefaultsPath` und `statePath` aufgelöst. Unbekannte Felder und leere Einträge in `modelAliases` oder `harnessPrefixes` beenden den Start mit einem Fehler.
+
+**Ohne `harnessPrefixes`** kennt der Verteiler keine Harness-Modelle. Er ordnet sie dann den Codex-Accounts zu und nennt als Instanz den Codex-Account statt `claudeAgent`; gibt es keinen Codex-Account, findet er für das Modell keinen Account. Das Claude-Kontingent wird dadurch nicht belastet, die Antwort passt aber nicht dazu, wie das Modell tatsächlich gestartet wird. Der Dienst schreibt beim Start eine Zeile ins Protokoll, wenn die Liste leer ist.
+
 ## Sicherheit
 
 Die Profile liegen standardmaessig unter `~/.claude-account-switcher/accounts/`. Verzeichnisse erhalten Modus `0700`, Credential- und Statusdateien Modus `0600`. Schreibvorgaenge erfolgen ueber eine temporaere Datei mit `fsync` und atomarem Rename; parallele Switcher-Aufrufe werden per Dateilock serialisiert. Wer die Sperre nach 20 Sekunden nicht bekommt (`CLAUDE_ACCOUNT_SWITCHER_LOCK_WAIT_MS`), bricht mit „Der Account-Switcher ist gerade belegt“ ab, statt still zu warten. Dasselbe gilt für die Sperre einer laufenden Login-Erneuerung: ein Wechsel oder eine zweite Erneuerung desselben Accounts wartet höchstens diese Zeit darauf. Nur die Sicherung eines schon erneuerten Logins wartet, bis die Sperre frei ist.

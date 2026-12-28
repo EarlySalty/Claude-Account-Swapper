@@ -12,7 +12,7 @@ use super::model::{
     AccountView, Candidate, Decision, History, Mode, ParallelView, Pick, PickRequest, PoolView,
     Problem, ProblemCode, StateView,
 };
-use super::pyramid::{self, HARNESS_INSTANCE, Pyramid};
+use super::pyramid::{self, HARNESS_INSTANCE, ModelNames, Pyramid};
 use super::rules::{self, Assessment, Entry, PoolInput, Settings};
 use super::sources::{self, Account, Pool, Sources};
 use super::store::Store;
@@ -26,6 +26,7 @@ const DATABASE_MESSAGE: &str = "database is not reachable";
 pub struct Setup {
     pub pyramid_path: PathBuf,
     pub effort_defaults_path: Option<PathBuf>,
+    pub names: ModelNames,
     pub quota_urls: Vec<String>,
     pub state_path: PathBuf,
     pub switcher_store: PathBuf,
@@ -211,7 +212,7 @@ impl Inner {
     ) -> Vec<(String, String, Entry)> {
         let mut candidates = Vec::new();
         for (order, model) in models.iter().enumerate() {
-            if pyramid::runs_in_harness(model) {
+            if pyramid.runs_in_harness(model) {
                 if let Some(entry) = self.harness_entry(model, order, now) {
                     candidates.push((model.clone(), HARNESS_INSTANCE.to_owned(), entry));
                 }
@@ -599,6 +600,7 @@ impl Engine {
         let pyramid = Pyramid::read(
             &self.setup.pyramid_path,
             self.setup.effort_defaults_path.as_deref(),
+            &self.setup.names,
         );
         let mut inner = lock(&self.inner);
         let (candidates, pyramid) = match pyramid {
