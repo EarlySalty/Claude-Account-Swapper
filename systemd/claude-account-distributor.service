@@ -1,0 +1,12 @@
+[Unit]
+Description=Claude Account distributor (usage based model and account selection)
+
+[Service]
+ExecStart=__BINARY__ distributor --socket %h/.claude-account-distributor/distributor.sock --config %h/.claude-account-distributor/config.json
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

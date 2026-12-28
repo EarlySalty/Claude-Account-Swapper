@@ -203,7 +203,7 @@ fn default_socket_path() -> Result<PathBuf> {
         .join(SOCKET_FILE_NAME))
 }
 
-fn bind_socket(path: &Path) -> Result<Server> {
+pub(crate) fn bind_socket(path: &Path) -> Result<Server> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -219,7 +219,7 @@ fn bind_socket(path: &Path) -> Result<Server> {
     }
     remove_stale_socket(path)?;
     let server = Server::http_unix(path)
-        .map_err(|error| anyhow::anyhow!("Webmenü konnte nicht gestartet werden: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("Socket-Dienst konnte nicht gestartet werden: {error}"))?;
     fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))?;
     Ok(server)
 }
@@ -232,7 +232,7 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
         bail!("{} existiert und ist kein Socket.", path.display());
     }
     if UnixStream::connect(path).is_ok() {
-        bail!("Das Webmenü läuft bereits auf {}.", path.display());
+        bail!("Auf {} läuft bereits ein Dienst.", path.display());
     }
     fs::remove_file(path).with_context(|| format!("{} ist nicht entfernbar", path.display()))
 }

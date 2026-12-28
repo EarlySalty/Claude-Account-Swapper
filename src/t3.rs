@@ -97,7 +97,7 @@ pub struct ScopedWindow {
 
 /// Schreibt einen Modellnamen so wie T3 in `scopedWindowId` (klein, Rest als `_`), ohne
 /// Unterstriche an den Raendern.
-fn model_key(name: &str) -> String {
+pub(crate) fn model_key(name: &str) -> String {
     let mut key = String::new();
     for ch in name.to_lowercase().chars() {
         if ch.is_ascii_alphanumeric() {
@@ -163,7 +163,7 @@ impl Client {
         }
     }
 
-    fn shell(&self) -> Result<Value> {
+    pub(crate) fn shell(&self) -> Result<Value> {
         let body = self.authorized(|token| {
             let mut response = self
                 .agent
@@ -526,7 +526,7 @@ fn timestamp(value: &Value, field: &str) -> Option<DateTime<Utc>> {
         .map(|time| time.with_timezone(&Utc))
 }
 
-fn is_busy(thread: &Value) -> bool {
+pub(crate) fn is_busy(thread: &Value) -> bool {
     let active_run = thread
         .get("activeRunId")
         .is_some_and(|value| !value.is_null());

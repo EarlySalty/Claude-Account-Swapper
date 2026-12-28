@@ -159,6 +159,15 @@ enum AccountCommand {
         #[arg(long = "allowed-host", default_values_t = [claude_account_swapper::web::DEFAULT_ALLOWED_HOST.to_owned()])]
         allowed_hosts: Vec<String>,
     },
+    /// Nutzungsbasierte Kontowahl als lokaler Dienst (Schattenbetrieb)
+    Distributor {
+        /// Unix-Socket des Dienstes
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// JSON-Konfigurationsdatei
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 /// Ein Schalter, den man auf der Kommandozeile ohne Nachdenken trifft.
@@ -379,6 +388,13 @@ fn run() -> Result<()> {
             socket,
             allowed_hosts,
         }) => claude_account_swapper::web::serve(&app, socket, allowed_hosts),
+        Some(AccountCommand::Distributor { socket, config }) => {
+            claude_account_swapper::distributor::run(
+                app.store_dir(),
+                &socket.unwrap_or_else(claude_account_swapper::distributor::default_socket),
+                &config,
+            )
+        }
         None => app.interactive(),
     }
 }

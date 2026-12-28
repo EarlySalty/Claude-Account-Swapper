@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use wait_timeout::ChildExt;
 
 pub mod config;
+pub mod distributor;
 pub mod failover;
 pub mod forecast;
 pub mod idle_compact;
@@ -383,6 +384,10 @@ struct ActiveMemo {
 }
 
 impl App {
+    pub fn store_dir(&self) -> &std::path::Path {
+        &self.paths.store
+    }
+
     pub fn discover() -> Result<Self> {
         Ok(Self::with_paths(Paths::discover()?))
     }
