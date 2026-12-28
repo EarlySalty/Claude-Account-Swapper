@@ -2,7 +2,7 @@
 
 ## #14: Am Limit gescheiterte T3-Threads laufen auf einem anderen Account weiter
 
-Sind in T3 mehrere Claude-Instanzen mit eigenem Login eingerichtet, parkt T3 einen Thread, dessen Account mitten in der Aufgabe ans Limit kommt, bis zum Reset. Mit `claude-account limit-compact --failover on` setzt der Hintergrunddienst ihn stattdessen sofort auf der Instanz mit dem freiesten anderen Login fort — derselbe Wechsel wie im Modellwähler von T3, nur automatisch. Instanzen mit gleichem Login werden nie gegeneinander getauscht, ein Schub von Threads leert nicht ein Konto auf einmal, und ein Thread geht nie auf eine Instanz zurück, auf der er schon gescheitert ist, höchstens drei Versuche je Thread in sechs Stunden. Beim Messen zählt auch das Wochenfenster des Thread-Modells, und mit `--scope-sessions` wirkt der Failover nur auf die gelisteten Sitzungen.
+Sind in T3 mehrere Claude-Instanzen mit eigenem Login eingerichtet, parkt T3 einen Thread, dessen Account mitten in der Aufgabe ans Limit kommt, bis zum Reset. Mit `claude-account limit-compact --failover on` setzt der Hintergrunddienst ihn stattdessen sofort auf der Instanz mit dem freiesten anderen Login fort — derselbe Wechsel wie im Modellwähler von T3, nur automatisch. Instanzen mit gleichem Login werden nie gegeneinander getauscht, ein Schub von Threads leert nicht ein Konto auf einmal, und ein Thread geht nie auf eine Instanz zurück, auf der er schon gescheitert ist, höchstens drei Versuche je Thread in sechs Stunden. Beim Messen zählt auch das Wochenfenster des Thread-Modells, und mit `--scope-session` wirkt der Failover nur auf die gelisteten Sitzungen.
 
 ## #13: Ruhende Threads werden nach 30 Minuten kompaktiert
 
