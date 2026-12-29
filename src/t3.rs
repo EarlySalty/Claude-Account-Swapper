@@ -27,7 +27,7 @@ pub struct Client {
     token_path: PathBuf,
     t3_bin: PathBuf,
     proc_root: PathBuf,
-    instances: Vec<String>,
+    instances: Option<Vec<String>>,
     agent: ureq::Agent,
 }
 
@@ -174,13 +174,13 @@ impl Client {
             token_path,
             t3_bin,
             proc_root: PathBuf::from("/proc"),
-            instances: vec![crate::homes::MAIN_INSTANCE.to_owned()],
+            instances: None,
             agent,
         }
     }
 
     pub(crate) fn for_instances(mut self, instances: Vec<String>) -> Self {
-        self.instances = instances;
+        self.instances = Some(instances);
         self
     }
 
@@ -206,7 +206,11 @@ impl Client {
     }
 
     pub fn claude_threads(&self) -> Result<Vec<ThreadSummary>> {
-        parse_shell(&self.shell()?, &self.instances)
+        let instances = self
+            .instances
+            .as_deref()
+            .context("T3-Instanzen nicht bestimmt")?;
+        parse_shell(&self.shell()?, instances)
     }
 
     /// Threads, die am Nutzungslimit stehen und die noch niemand angefasst hat.

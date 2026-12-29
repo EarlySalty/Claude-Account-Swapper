@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, LimitCompact};
 use crate::forecast;
+use crate::homes::HookScope;
 use crate::jobs::{ContinuationGuard, JobKind};
 use crate::t3::{self, ENTRYPOINT_ENV, ThreadSummary, is_t3_entrypoint};
 use crate::usage::Candidate;
@@ -1150,13 +1151,13 @@ impl App {
         self.load_limit_state()
             .ok()
             .is_none_or(|state| state.active)
-            || self.account.is_some() && !self.account_can_spend()
+            || self.account.is_some() && !self.account_can_spend().unwrap_or(false)
     }
 
-    fn account_can_spend(&self) -> bool {
+    pub(crate) fn account_can_spend(&self) -> Result<bool> {
         let key = self.account_key();
-        self.cached_levels_for(key.as_deref())
-            .is_ok_and(|levels| may_spend(&self.load_config(), &levels, key.as_deref()))
+        let levels = self.cached_levels_for(key.as_deref())?;
+        Ok(may_spend(&self.load_config(), &levels, key.as_deref()))
     }
 
     pub(crate) fn check_config_file(&self) -> Result<()> {
@@ -1193,18 +1194,28 @@ impl App {
     }
 
     pub fn hook(&self, input: &str) -> Result<Option<String>> {
-        match self.hook_home()? {
-            Some(_) if !is_t3_entrypoint(std::env::var(ENTRYPOINT_ENV).ok().as_deref()) => Ok(None),
-            Some(home) => home.hook_here(input),
-            None => self.hook_here(input),
+        self.hook_from(input, std::env::var(ENTRYPOINT_ENV).ok())
+    }
+
+    pub(crate) fn hook_from(
+        &self,
+        input: &str,
+        entrypoint: Option<String>,
+    ) -> Result<Option<String>> {
+        match self.hook_scope()? {
+            HookScope::Own => self.hook_here(input, entrypoint),
+            HookScope::Home(home) if is_t3_entrypoint(entrypoint.as_deref()) => {
+                home.hook_here(input, entrypoint)
+            }
+            HookScope::Home(_) | HookScope::Foreign => Ok(None),
         }
     }
 
-    fn hook_here(&self, input: &str) -> Result<Option<String>> {
+    fn hook_here(&self, input: &str, entrypoint: Option<String>) -> Result<Option<String>> {
         let state = self.load_limit_state()?;
         let mut input: HookInput =
             serde_json::from_str(input).context("Hook-Eingabe ist kein JSON")?;
-        input.entrypoint = std::env::var(ENTRYPOINT_ENV).ok();
+        input.entrypoint = entrypoint;
         let catalog = load_claude_models();
         if hook_should_forget(&input, &catalog) {
             if state.sessions.contains_key(&input.session_id)
@@ -1322,6 +1333,10 @@ impl App {
             .map(|profile| profile.name.clone())
     }
 
+    pub(crate) fn t3_thread_client(&self, limit: &LimitCompact) -> Result<t3::Client> {
+        Ok(self.t3_client(limit).for_instances(self.instances()?))
+    }
+
     pub(crate) fn t3_client(&self, limit: &LimitCompact) -> t3::Client {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -1331,7 +1346,6 @@ impl App {
             self.paths.store.join(TOKEN_FILE),
             home.join(".local/bin/t3"),
         )
-        .for_instances(self.instances())
     }
 
     fn pool_burn(&self, levels: &[Level], now: u64) -> Option<f64> {
@@ -1354,7 +1368,7 @@ impl App {
 
     fn cached_levels_for(&self, active: Option<&str>) -> Result<Vec<Level>> {
         if let Some(key) = self.account_key() {
-            let candidate = self.account_candidate(unix_timestamp()?);
+            let candidate = self.account_candidate(unix_timestamp()?)?;
             return Ok(vec![(key, candidate)]);
         }
         let mut profiles = self.load_profiles()?;
@@ -1655,7 +1669,7 @@ impl App {
     }
 
     fn compact_pass(&self, limit: &LimitCompact, state: &LimitState) -> Result<()> {
-        let client = self.t3_client(limit);
+        let client = self.t3_thread_client(limit)?;
         let threads = client.claude_threads()?;
         if state.active
             && threads
@@ -1842,7 +1856,7 @@ impl App {
         limit: &LimitCompact,
         state: &LimitState,
     ) -> Result<(Vec<ThreadSummary>, t3::Rpc)> {
-        let client = self.t3_client(limit);
+        let client = self.t3_thread_client(limit)?;
         let threads = client.claude_threads()?;
         let mut rpc = client.connect()?;
         self.map_sessions(&mut rpc, &threads, state)?;
@@ -2092,13 +2106,26 @@ impl App {
         } else {
             println!("T3-Failover: aus");
         }
-        if let Ok(levels) = self.cached_levels() {
-            let burn = self.pool_burn(&levels, unix_timestamp()?);
-            println!("Prognose: {}", describe_forecast(&config, &levels, burn));
-        }
+        self.print_forecast(&config)?;
         for name in self.accounts_without_figures()? {
             println!("{}", self.no_figures_message(&name));
         }
+        self.print_pause_state()?;
+        self.print_separate_homes()
+    }
+
+    pub(crate) fn print_forecast(&self, config: &Config) -> Result<()> {
+        match self.cached_levels() {
+            Ok(levels) => {
+                let burn = self.pool_burn(&levels, unix_timestamp()?);
+                println!("Prognose: {}", describe_forecast(config, &levels, burn));
+            }
+            Err(error) => println!("Prognose: nicht bestimmbar ({error:#})"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn print_pause_state(&self) -> Result<()> {
         let state = self.load_limit_state()?;
         match (state.active, state.sessions.is_empty()) {
             (true, _) => println!("Zustand: Pause aktiv ({})", state.reason),
@@ -2141,6 +2168,30 @@ pub fn log_hook_failure(error: &anyhow::Error) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resume_armed_by_t3_is_waited_for_only_around_its_reset() {
+        let now = Utc::now();
+        let armed = |seconds_from_now: Option<i64>| ThreadSummary {
+            auto_resume_at: seconds_from_now
+                .map(|seconds| now + chrono::Duration::seconds(seconds)),
+            id: "t".to_owned(),
+            busy: false,
+            settled: false,
+            last_run_completed_at: None,
+            last_user_message_at: None,
+            updated_at: None,
+        };
+        let grace = RESUME_GRACE_SECONDS as i64;
+        assert!(!t3_resumes_now(&armed(None), now));
+        assert!(!t3_resumes_now(
+            &armed(Some(T3_RESUME_LEAD_SECONDS + 1)),
+            now
+        ));
+        assert!(t3_resumes_now(&armed(Some(T3_RESUME_LEAD_SECONDS)), now));
+        assert!(t3_resumes_now(&armed(Some(1 - grace)), now));
+        assert!(!t3_resumes_now(&armed(Some(-grace)), now));
+    }
+
     #[test]
     fn active_account_pauses_at_97_without_waiting_for_other_accounts_or_reset() {
         let config = config(false);

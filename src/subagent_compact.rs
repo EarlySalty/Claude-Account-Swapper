@@ -8,6 +8,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LimitCompact;
+use crate::homes::HookScope;
 use crate::t3::{self, ENTRYPOINT_ENV, ThreadSummary, is_t3_entrypoint};
 use crate::{App, log_event, log_once, unix_millis};
 
@@ -156,17 +157,32 @@ impl App {
     }
 
     pub fn note_subagent_spawn(&self, input: &str) -> Result<()> {
+        self.note_subagent_spawn_from(input, std::env::var(ENTRYPOINT_ENV).ok())
+    }
+
+    pub(crate) fn note_subagent_spawn_from(
+        &self,
+        input: &str,
+        entrypoint: Option<String>,
+    ) -> Result<()> {
         let Ok(input) = serde_json::from_str::<SpawnInput>(input) else {
             return Ok(());
         };
         if !is_parent_spawn(&input) {
             return Ok(());
         }
-        if !is_t3_entrypoint(std::env::var(ENTRYPOINT_ENV).ok().as_deref()) {
+        if !is_t3_entrypoint(entrypoint.as_deref()) {
             return Ok(());
         }
-        let home = self.hook_home()?;
-        let app = home.as_ref().unwrap_or(self);
+        let home;
+        let app = match self.hook_scope()? {
+            HookScope::Own => self,
+            HookScope::Home(separate) => {
+                home = separate;
+                &home
+            }
+            HookScope::Foreign => return Ok(()),
+        };
         app.check_config_file()?;
         let limit = app.load_config().limit_compact;
         if !limit.after_subagent || !in_scope(&input.session_id, &limit) {
@@ -216,10 +232,13 @@ impl App {
         }
         self.check_config_file()?;
         let limit = self.load_config().limit_compact;
-        if !limit.after_subagent || self.limit_pause_holds() {
+        if !limit.after_subagent || self.load_limit_state()?.active {
             return self.update_marks(|marks| marks.sessions.clear());
         }
-        let client = self.t3_client(&limit);
+        if self.account.is_some() && !self.account_can_spend()? {
+            return Ok(());
+        }
+        let client = self.t3_thread_client(&limit)?;
         let threads = client.claude_threads()?;
         let mut rpc: Option<t3::Rpc> = None;
         for (session, mark) in marks.sessions {

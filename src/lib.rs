@@ -2554,6 +2554,9 @@ impl App {
     }
 
     fn usage_history_path(&self, name: &str) -> Result<PathBuf> {
+        if self.account_key().as_deref() == Some(name) {
+            return Ok(self.scoped_file("usage-history.json"));
+        }
         let profile = self.load_profile(name)?;
         Ok(self.gate_path(&profile)?.with_extension("history.json"))
     }

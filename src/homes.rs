@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::config::LimitCompact;
 use crate::t3::{self, ClaudeAccount};
 use crate::usage::{Bucket, CachedUsage, Candidate, Usage};
 use crate::{App, USAGE_CACHE_MAX_AGE_SECONDS, atomic_write, log_once, unix_timestamp};
@@ -74,8 +76,22 @@ struct InstanceConfig {
     home_path: Option<String>,
 }
 
+pub(crate) enum HookScope {
+    Own,
+    Home(Box<App>),
+    Foreign,
+}
+
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+fn resolved(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(error) => Err(error).with_context(|| format!("{} nicht aufzulösen", path.display())),
+    }
 }
 
 fn expanded(text: &str, user_home: &Path) -> PathBuf {
@@ -103,7 +119,7 @@ impl Layout {
         let settings: Settings = serde_json::from_slice(&data)
             .map_err(|_| anyhow::anyhow!("T3-Einstellungen sind nicht zu verstehen"))?;
         let user_home = self.main.parent().unwrap_or(Path::new("/"));
-        let main = canonical(&self.main);
+        let main = resolved(&self.main)?;
         let mut homes = Homes {
             main_instances: Vec::new(),
             separate: Vec::new(),
@@ -121,7 +137,8 @@ impl Layout {
                 .as_deref()
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
-                .map(|path| canonical(&expanded(path, user_home)))
+                .map(|path| resolved(&expanded(path, user_home)))
+                .transpose()?
                 .filter(|dir| *dir != main);
             let Some(dir) = dir else {
                 homes.main_instances.push(id);
@@ -149,8 +166,20 @@ pub(crate) fn home_key(dir: &Path) -> String {
     format!("{name}-{}", &digest[..8])
 }
 
-fn login_of(claude_json: &Path) -> Option<(String, String)> {
-    let value: Value = serde_json::from_slice(&fs::read(claude_json).ok()?).ok()?;
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("{} nicht lesbar", path.display())),
+    }
+}
+
+fn login_of(claude_json: &Path) -> Result<Option<(String, String)>> {
+    let Some(data) = read_if_present(claude_json)? else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_slice(&data)
+        .map_err(|_| anyhow::anyhow!("{} ist nicht zu verstehen", claude_json.display()))?;
     let text = |pointer: &str| {
         value
             .pointer(pointer)
@@ -159,10 +188,11 @@ fn login_of(claude_json: &Path) -> Option<(String, String)> {
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    Some((
-        text("/oauthAccount/emailAddress")?,
-        text("/oauthAccount/organizationUuid")?,
-    ))
+    Ok(text("/oauthAccount/emailAddress").zip(text("/oauthAccount/organizationUuid")))
+}
+
+fn needs_figures(limit: &LimitCompact) -> bool {
+    limit.enabled || limit.after_subagent || limit.idle_compact_minutes > 0
 }
 
 fn measured(accounts: &[ClaudeAccount], instances: &[String], now: u64) -> Option<CachedUsage> {
@@ -193,8 +223,11 @@ fn report(spoken: &mut HashMap<String, String>, key: &str, message: Result<(), S
 }
 
 fn link(source: &Path, target: &Path) -> Result<(), String> {
+    let present = source
+        .try_exists()
+        .map_err(|error| format!("{} nicht lesbar: {error}", source.display()))?;
     let existing = fs::symlink_metadata(target);
-    if !source.exists() {
+    if !present {
         if existing.is_ok() && fs::read_link(target).is_ok_and(|to| to == source) {
             fs::remove_file(target).map_err(|error| format!("{}: {error}", target.display()))?;
         }
@@ -213,24 +246,28 @@ fn link(source: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-fn skill_names(main: &Path, home: &Path) -> Vec<std::ffi::OsString> {
-    let listed = |dir: &Path| {
-        fs::read_dir(dir.join(SKILLS))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name())
-            .collect::<Vec<_>>()
+fn entry_names(dir: &Path) -> Result<Vec<OsString>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("{} nicht lesbar", dir.display())),
     };
-    let mut names = listed(main);
-    names.extend(listed(home).into_iter().filter(|name| {
+    entries
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()
+        .with_context(|| format!("{} nicht lesbar", dir.display()))
+}
+
+fn skill_names(main: &Path, home: &Path) -> Result<Vec<OsString>> {
+    let mut names = entry_names(&main.join(SKILLS))?;
+    names.extend(entry_names(&home.join(SKILLS))?.into_iter().filter(|name| {
         fs::read_link(home.join(SKILLS).join(name))
             .is_ok_and(|to| to == main.join(SKILLS).join(name))
     }));
     names.retain(|name| name != FOREIGN_SKILLS);
     names.sort();
     names.dedup();
-    names
+    Ok(names)
 }
 
 fn link_home(main: &Path, home: &Path, spoken: &mut HashMap<String, String>) {
@@ -241,7 +278,16 @@ fn link_home(main: &Path, home: &Path, spoken: &mut HashMap<String, String>) {
         let result = link(&main.join(name), &home.join(name));
         report(spoken, &format!("link:{name}"), result);
     }
-    let names = skill_names(main, home);
+    let names = match skill_names(main, home) {
+        Ok(names) => {
+            spoken.remove("link:skill-list");
+            names
+        }
+        Err(error) => {
+            log_once(spoken, "link:skill-list", &format!("{error:#}"));
+            return;
+        }
+    };
     if names.is_empty() {
         return;
     }
@@ -274,11 +320,11 @@ impl App {
         }
     }
 
-    pub(crate) fn instances(&self) -> Vec<String> {
-        match &self.account {
+    pub(crate) fn instances(&self) -> Result<Vec<String>> {
+        Ok(match &self.account {
             Some(home) => home.instances.clone(),
-            None => self.homes().unwrap_or_default().main_instances,
-        }
+            None => self.homes()?.main_instances,
+        })
     }
 
     pub(crate) fn account_key(&self) -> Option<String> {
@@ -305,48 +351,113 @@ impl App {
         app
     }
 
-    pub(crate) fn hook_home(&self) -> Result<Option<App>> {
+    pub(crate) fn hook_scope(&self) -> Result<HookScope> {
         let (None, Some(layout)) = (&self.account, &self.layout) else {
-            return Ok(None);
+            return Ok(HookScope::Own);
         };
-        let Some(current) = self.paths.credentials.parent().map(canonical) else {
-            return Ok(None);
-        };
-        if current == canonical(&layout.main) {
-            return Ok(None);
+        let current = self
+            .paths
+            .credentials
+            .parent()
+            .context("Konfigurationsordner unbekannt")?;
+        let current = resolved(current)?;
+        if current == resolved(&layout.main)? {
+            return Ok(HookScope::Own);
         }
         Ok(layout
             .homes()?
             .separate
             .into_iter()
             .find(|home| home.dir == current)
-            .map(|home| self.for_home(home)))
+            .map_or(HookScope::Foreign, |home| {
+                HookScope::Home(Box::new(self.for_home(home)))
+            }))
     }
 
-    pub(crate) fn account_candidate(&self, now: u64) -> Option<Candidate> {
-        let home = self.account.as_ref()?;
-        let measured: Option<CachedUsage> = fs::read(self.scoped_file("instance-usage.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok());
-        let profile = login_of(&self.paths.claude_json).and_then(|(email, org)| {
-            self.load_profiles().ok()?.into_iter().find(|profile| {
-                profile.email.trim().eq_ignore_ascii_case(&email)
-                    && profile.org_id.as_deref().map(str::trim) == Some(org.as_str())
-            })
-        });
+    fn measured_usage(&self) -> Result<Option<CachedUsage>> {
+        Ok(read_if_present(&self.scoped_file("instance-usage.json"))?
+            .and_then(|data| serde_json::from_slice(&data).ok()))
+    }
+
+    fn login_profile(&self) -> Result<Option<crate::Profile>> {
+        let Some((email, org)) = login_of(&self.paths.claude_json)? else {
+            return Ok(None);
+        };
+        Ok(self.load_profiles()?.into_iter().find(|profile| {
+            profile.email.trim().eq_ignore_ascii_case(&email)
+                && profile.org_id.as_deref().map(str::trim) == Some(org.as_str())
+        }))
+    }
+
+    fn account_figures(&self, now: u64) -> Result<(Option<CachedUsage>, Option<crate::Profile>)> {
+        let profile = self.login_profile()?;
         let saved = profile
             .as_ref()
             .and_then(|profile| self.read_cached_usage(&profile.name));
-        [measured, saved]
+        let freshest = [self.measured_usage()?, saved]
             .into_iter()
             .flatten()
             .filter(|cached| now.saturating_sub(cached.fetched_at) <= USAGE_CACHE_MAX_AGE_SECONDS)
-            .max_by_key(|cached| cached.fetched_at)
-            .map(|cached| Candidate {
-                name: home_key(&home.dir),
-                usage: cached.usage.settled(Utc::now()),
-                stops: profile.map(|profile| profile.limits).unwrap_or_default(),
-            })
+            .max_by_key(|cached| cached.fetched_at);
+        Ok((freshest, profile))
+    }
+
+    pub(crate) fn account_candidate(&self, now: u64) -> Result<Option<Candidate>> {
+        let Some(home) = self.account.as_ref() else {
+            return Ok(None);
+        };
+        let (figures, profile) = self.account_figures(now)?;
+        Ok(figures.map(|cached| Candidate {
+            name: home_key(&home.dir),
+            usage: cached.usage.settled(Utc::now()),
+            stops: profile.map(|profile| profile.limits).unwrap_or_default(),
+        }))
+    }
+
+    fn remember_account_sample(&self) -> Result<()> {
+        let Some(key) = self.account_key() else {
+            return Ok(());
+        };
+        let (Some(cached), _) = self.account_figures(unix_timestamp()?)? else {
+            return Ok(());
+        };
+        self.remember_usage_sample(&key, &cached.usage, cached.fetched_at)
+    }
+
+    pub(crate) fn print_separate_homes(&self) -> Result<()> {
+        for home in self.homes()?.separate {
+            println!(
+                "Claude-Instanz {} ({}):",
+                home.instances.join(", "),
+                home.dir.display()
+            );
+            if let Err(error) = self.for_home(home).print_home_status() {
+                println!("  Zustand nicht lesbar: {error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    fn print_home_status(&self) -> Result<()> {
+        let now = unix_timestamp()?;
+        match self.account_figures(now)?.0 {
+            Some(cached) => {
+                let usage = cached.usage.settled(Utc::now());
+                println!(
+                    "Auslastung: 5h {}, 7d {:.0}%, gemessen vor {} min",
+                    crate::five_hour_percent(&usage.five_hour),
+                    usage.seven_day.utilization,
+                    now.saturating_sub(cached.fetched_at) / 60
+                );
+            }
+            None => println!(
+                "Auslastung: keine Messung aus den letzten {} min. Limit-Pause und Prognose \
+                 arbeiten ohne sie.",
+                USAGE_CACHE_MAX_AGE_SECONDS / 60
+            ),
+        }
+        self.print_forecast(&self.load_config())?;
+        self.print_pause_state()
     }
 
     fn remember_account_usage(&self, client: &t3::Client, spoken: &mut HashMap<String, String>) {
@@ -402,8 +513,17 @@ impl App {
             let spoken = all.entry(home_key(&home.dir)).or_default();
             link_home(&layout.main, &home.dir, spoken);
             let config = app.load_config();
-            let client = app.t3_client(&config.limit_compact);
-            app.remember_account_usage(&client, spoken);
+            if needs_figures(&config.limit_compact) {
+                let client = app.t3_client(&config.limit_compact);
+                app.remember_account_usage(&client, spoken);
+                let sampled = app.remember_account_sample().map_err(|error| {
+                    format!(
+                        "Auslastungsverlauf für {} nicht gespeichert: {error:#}",
+                        home.dir.display()
+                    )
+                });
+                report(spoken, "home-history", sampled);
+            }
             let result = app.limit_tick(&config, spoken).map_err(|error| {
                 format!(
                     "Limit-Pause für {} fehlgeschlagen: {error:#}",
@@ -506,5 +626,148 @@ mod tests {
         let mut spoken = HashMap::new();
         link_home(root.path(), root.path(), &mut spoken);
         assert!(std::fs::read_link(root.path().join("settings.json")).is_err());
+    }
+
+    fn app_in(root: &Path, folder: &str) -> App {
+        let dir = root.join(folder);
+        let mut app = App::with_paths(crate::Paths {
+            credentials: dir.join(".credentials.json"),
+            claude_json: dir.join(".claude.json"),
+            store: root.join("store"),
+            claude_bin: root.join("no-claude"),
+        });
+        app.layout = Some(Layout::of(root));
+        app
+    }
+
+    fn two_homes() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonical(temp.path());
+        for folder in [".claude", ".claude-second", ".claude-unlisted"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        layout(
+            &root,
+            json!({
+                "claudeAgent": { "driver": "claudeAgent" },
+                "second": { "driver": "claudeAgent", "config": { "homePath": "~/.claude-second" } }
+            }),
+        );
+        (temp, root)
+    }
+
+    fn configure(app: &App, automation: bool) {
+        app.update_config(|config| {
+            config.limit_compact.enabled = automation;
+            config.limit_compact.after_subagent = automation;
+            config.limit_compact.t3_url = "http://127.0.0.1:1".to_owned();
+        })
+        .unwrap();
+    }
+
+    fn second_home(app: &App) -> App {
+        let homes = app.homes().unwrap();
+        app.for_home(homes.separate[0].clone())
+    }
+
+    fn measure(app: &App, weekly: f64) {
+        let figures = json!({
+            "five_hour": { "utilization": 0.0, "resets_at": null, "unlimited": true },
+            "seven_day": { "utilization": weekly, "resets_at": Utc::now() + chrono::Duration::days(3) },
+            "fetched_at": unix_timestamp().unwrap(),
+            "via_t3": true
+        });
+        atomic_write(
+            &app.scoped_file("instance-usage.json"),
+            figures.to_string().as_bytes(),
+            0o600,
+        )
+        .unwrap();
+    }
+
+    fn stop() -> String {
+        json!({ "hook_event_name": "Stop", "session_id": "s", "model": "claude-opus-4-6" })
+            .to_string()
+    }
+
+    fn stored(root: &Path) -> Vec<OsString> {
+        entry_names(&root.join("store")).unwrap()
+    }
+
+    #[test]
+    fn a_listed_home_at_its_limit_pauses_in_its_own_state_only() {
+        let (_temp, root) = two_homes();
+        let app = app_in(&root, ".claude-second");
+        configure(&app, true);
+        let home = second_home(&app);
+        measure(&home, 100.0);
+        let sdk = Some("sdk-ts".to_owned());
+        assert_eq!(app.hook_from(&stop(), None).unwrap(), None);
+        assert!(!home.load_limit_state().unwrap().active);
+        let reply = app.hook_from(&stop(), sdk.clone()).unwrap().unwrap();
+        assert!(reply.contains("block"));
+        assert!(home.load_limit_state().unwrap().active);
+        assert!(!root.join("store/limit-compact.json").exists());
+        let main = app_in(&root, ".claude");
+        assert_eq!(main.hook_from(&stop(), sdk).unwrap(), None);
+        assert!(!main.load_limit_state().unwrap().active);
+    }
+
+    #[test]
+    fn a_folder_that_is_neither_main_nor_listed_writes_nothing() {
+        let (_temp, root) = two_homes();
+        let app = app_in(&root, ".claude-unlisted");
+        configure(&app, true);
+        let before = stored(&root);
+        let spawn = json!({
+            "hook_event_name": "PostToolUse", "session_id": "s", "model": "claude-opus-4-6",
+            "tool_name": "Agent", "tool_input": {}
+        })
+        .to_string();
+        let sdk = Some("sdk-ts".to_owned());
+        assert_eq!(app.hook_from(&stop(), sdk.clone()).unwrap(), None);
+        app.note_subagent_spawn_from(&spawn, sdk).unwrap();
+        assert_eq!(stored(&root), before);
+    }
+
+    #[test]
+    fn unreadable_t3_settings_give_no_instance_list_to_act_on() {
+        let (_temp, root) = two_homes();
+        std::fs::write(Layout::of(&root).t3_settings, "{ kaputt").unwrap();
+        assert!(app_in(&root, ".claude").instances().is_err());
+        let unlisted = app_in(&root, ".claude-unlisted");
+        assert!(
+            unlisted
+                .hook_from(&stop(), Some("sdk-ts".to_owned()))
+                .is_err()
+        );
+        assert!(!root.join("store").exists());
+    }
+
+    #[test]
+    fn figures_of_a_home_feed_its_own_forecast_history() {
+        let (_temp, root) = two_homes();
+        let app = app_in(&root, ".claude");
+        configure(&app, true);
+        let home = second_home(&app);
+        measure(&home, 10.0);
+        home.remember_account_sample().unwrap();
+        let key = home.account_key().unwrap();
+        assert_eq!(home.usage_history(&key).len(), 1);
+        assert!(app.usage_history(&key).is_empty());
+    }
+
+    #[test]
+    fn a_home_with_all_automation_off_is_linked_without_asking_t3() {
+        let (_temp, root) = two_homes();
+        std::fs::write(root.join(".claude/settings.json"), "{}").unwrap();
+        let app = app_in(&root, ".claude");
+        configure(&app, false);
+        let mut spoken = HashMap::new();
+        app.separate_homes_tick(&mut spoken);
+        let said = app.home_spoken.lock().unwrap();
+        assert!(said.values().all(|home| !home.contains_key("home-usage")));
+        assert!(!root.join("store").join(crate::limit::TOKEN_FILE).exists());
+        assert!(std::fs::read_link(root.join(".claude-second/settings.json")).is_ok());
     }
 }

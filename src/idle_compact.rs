@@ -116,7 +116,7 @@ impl App {
         if limit.idle_compact_minutes == 0 || self.limit_pause_holds() {
             return Ok(());
         }
-        let client = self.t3_client(&limit);
+        let client = self.t3_thread_client(&limit)?;
         let threads = client.claude_threads()?;
         let now = Utc::now();
         let candidates: Vec<&ThreadSummary> = threads

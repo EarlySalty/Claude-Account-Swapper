@@ -252,6 +252,10 @@ Limit-Pause, Kompaktieren und Fortsetzen gelten für jede Claude-Instanz, die in
 - Sitzungen, die nicht aus T3 kommen, hält die Limit-Pause in diesen Ordnern nicht an.
 - Der Dienst verlinkt `settings.json`, `CLAUDE.md`, `agents`, `commands`, `output-styles` und eigene Skills aus `~/.claude` dorthin. Vorhandene eigene Dateien bleiben stehen und werden im Journal genannt.
 - Setzt T3 einen Thread beim Reset selbst fort, wartet der Switcher und schickt keine zweite Fortsetzung.
+- `claude-account limit-compact` zeigt jede weitere Instanz mit Auslastung, Prognose, pausierten Sitzungen und Kompaktierungen oder nennt die fehlende Messung.
+- T3 wird für diese Ordner nur gefragt, wenn Limit-Pause, Kompaktieren nach einem Subagent oder Kompaktieren bei Leerlauf eingeschaltet ist. Verlinkt wird immer.
+
+Ein Konfigurationsordner, der weder `~/.claude` ist noch in T3 steht (etwa ein eigenes `CLAUDE_CONFIG_DIR` im Terminal), bekommt keine Limit-Pause, und der Switcher merkt sich für ihn nichts.
 
 ### Das Fenster von selbst eroeffnen
 
