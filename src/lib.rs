@@ -26,6 +26,7 @@ pub mod jobs;
 pub mod limit;
 pub mod subagent_compact;
 pub mod t3;
+mod t3_usage;
 pub mod usage;
 pub mod web;
 
@@ -52,6 +53,7 @@ const USAGE_REFRESH_IDLE_SECONDS: u64 = 600;
 /// Ein Fuenf-Stunden-Fenster bewegt sich in 30 Minuten nicht so weit, dass die Entscheidung
 /// dadurch unbrauchbar wuerde - eine ausgefallene Bewertung dagegen schon.
 const USAGE_CACHE_MAX_AGE_SECONDS: u64 = 30 * 60;
+const NO_FIGURES_KEY: &str = "no-figures:";
 const PACING_CACHE_MAX_AGE_SECONDS: u64 = USAGE_REFRESH_IDLE_SECONDS;
 const USAGE_BACKOFF_DEFAULT_SECONDS: u64 = 5 * 60;
 const MAX_API_DELAY_SECONDS: u64 = 24 * 60 * 60;
@@ -352,12 +354,15 @@ impl AuthStatus {
     }
 }
 
+type T3Memo = (Instant, Vec<t3::ClaudeAccount>);
+
 #[derive(Clone)]
 pub struct App {
     paths: Paths,
     active_memo: Arc<Mutex<Option<ActiveMemo>>>,
     live_account_memo: Arc<Mutex<Option<LiveAccountMemo>>>,
     error_memo: Arc<Mutex<HashMap<String, String>>>,
+    t3_memo: Arc<Mutex<Option<T3Memo>>>,
 }
 
 struct LiveAccountMemo {
@@ -398,6 +403,7 @@ impl App {
             active_memo: Arc::new(Mutex::new(None)),
             live_account_memo: Arc::new(Mutex::new(None)),
             error_memo: Arc::new(Mutex::new(HashMap::new())),
+            t3_memo: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -881,7 +887,7 @@ impl App {
                     })
                 });
                 let usage_error = usage.is_none().then(|| {
-                    if inactive { SubscriptionInactive.to_string() } else { "Keine aktuelle Auslastung verfügbar".to_owned() }
+                    if inactive { SubscriptionInactive.to_string() } else { t3_usage::no_figures_message(&profile.name) }
                 });
 
                 serde_json::json!({
@@ -1772,8 +1778,13 @@ impl App {
                 Ok(usage) => {
                     if let Some(cached) = self.read_cached_usage(&profile.name) {
                         println!(
-                            "    Messstand: {} s alt (gespeicherte API-Messung)",
-                            unix_timestamp()?.saturating_sub(cached.fetched_at)
+                            "    Messstand: {} s alt, Quelle: {}",
+                            unix_timestamp()?.saturating_sub(cached.fetched_at),
+                            if cached.via_t3 {
+                                "T3"
+                            } else {
+                                "Auslastungs-API"
+                            }
                         );
                     }
                     println!("    5h:  {}", describe_five_hour(&usage.five_hour));
@@ -2592,7 +2603,11 @@ impl App {
             let path = self.gate_path(&profile)?;
             let mut gate = self.read_gate(&path)?;
             gate.previous = gate.cached;
-            gate.cached = Some(CachedUsage { usage, fetched_at });
+            gate.cached = Some(CachedUsage {
+                usage,
+                fetched_at,
+                via_t3: false,
+            });
             atomic_write(&path, &serde_json::to_vec(&gate)?, 0o600)?;
             self.remember_usage_sample(name, &usage, fetched_at)
         })();
@@ -2664,6 +2679,9 @@ impl App {
     /// sein Snapshot kann aelter sein, und ein abgelaufener Token aus dem Snapshot wuerde eine
     /// Auffrischung ausloesen, die den laufenden Login unter offenen Sessions wegrotiert.
     fn profile_usage(&self, profile: &Profile, allow_renew: bool) -> Result<Usage> {
+        if let Some(usage) = self.usage_from_t3(profile)? {
+            return Ok(usage);
+        }
         let (credentials, is_live) = self.usage_credentials(profile)?;
         let credentials = if needs_refresh(&credentials) {
             if is_live {
@@ -2763,6 +2781,15 @@ impl App {
                 budget.failures
             ));
         }
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.downcast_ref::<usage::RateLimited>().is_none())
+        {
+            budget.failures = 0;
+            budget.until = 0;
+            atomic_write(&budget_path, &serde_json::to_vec(&budget)?, 0o600)?;
+        }
         if let Ok(usage) = result.as_ref() {
             if usage.five_hour.unlimited
                 && !gate
@@ -2782,6 +2809,7 @@ impl App {
             gate.cached = Some(CachedUsage {
                 usage: *usage,
                 fetched_at: finished,
+                via_t3: false,
             });
             atomic_write(&path, &serde_json::to_vec(&gate)?, 0o600)?;
             budget.failures = 0;
@@ -3762,6 +3790,18 @@ impl App {
                     &format!("Auslastung von {} nicht abrufbar: {error:#}", profile.name),
                 ),
             }
+        }
+        let without = self.accounts_without_figures()?;
+        spoken.retain(|key, _| {
+            key.strip_prefix(NO_FIGURES_KEY)
+                .is_none_or(|name| without.iter().any(|missing| missing == name))
+        });
+        for name in &without {
+            log_once(
+                spoken,
+                &format!("{NO_FIGURES_KEY}{name}"),
+                &t3_usage::no_figures_message(name),
+            );
         }
         match self.resolve_ping_confirmations() {
             Ok(()) => {
@@ -5230,6 +5270,7 @@ mod tests {
                     seven_day: usage::Bucket::new(11.0, None),
                 },
                 fetched_at: now - 1060 * 60,
+                via_t3: false,
             }),
             ..Default::default()
         };
@@ -5265,6 +5306,7 @@ mod tests {
                 five_hour: usage::Bucket::new(1.0, chrono::DateTime::from_timestamp(reset, 0)),
                 seven_day: usage::Bucket::new(1.0, None),
             },
+            via_t3: false,
         };
         assert!(
             confirmed_window(cached(1100, 10000), 1000, 1200)
@@ -5313,6 +5355,7 @@ mod tests {
                 five_hour: usage::Bucket::new(value, reset),
                 seven_day: usage::Bucket::new(value / 2.0, reset),
             },
+            via_t3: false,
         };
         UsageGate {
             previous: Some(sample(first, 1000)),

@@ -20,7 +20,7 @@ use crate::{App, JobOptions, log_event, log_once, log_problem, unix_millis, unix
 const STATE_FILE: &str = "limit-compact.json";
 const LOCK_FILE: &str = ".limit-compact.lock";
 const TICK_LOCK_FILE: &str = ".limit-tick.lock";
-const TOKEN_FILE: &str = "t3-bearer";
+pub(crate) const TOKEN_FILE: &str = "t3-bearer";
 const COMPACT_COMMAND: &str = "/compact";
 pub(crate) const RESUME_MARKER: &str = "[claude-account]";
 const RESUME_JOB_TITLE: &str = "Nach der Limit-Pause fortsetzen";
@@ -2060,6 +2060,9 @@ impl App {
         if let Ok(levels) = self.cached_levels() {
             let burn = self.pool_burn(&levels, unix_timestamp()?);
             println!("Prognose: {}", describe_forecast(&config, &levels, burn));
+        }
+        for name in self.accounts_without_figures()? {
+            println!("{}", crate::t3_usage::no_figures_message(&name));
         }
         let state = self.load_limit_state()?;
         match (state.active, state.sessions.is_empty()) {

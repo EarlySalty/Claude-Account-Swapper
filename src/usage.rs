@@ -72,6 +72,8 @@ pub struct CachedUsage {
     pub usage: Usage,
     /// Unix-Sekunden der Abfrage, die diesen Stand geliefert hat.
     pub fetched_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_t3: bool,
 }
 
 /// Wie weit ein einzelner Account benutzt werden darf.

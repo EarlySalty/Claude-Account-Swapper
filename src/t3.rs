@@ -10,6 +10,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
 
+use crate::usage::Bucket;
+
 const REQUEST_TIMEOUT_SECONDS: u64 = 15;
 const RPC_TIMEOUT_SECONDS: u64 = 30;
 const PROTOCOL_VERSION: &str = "2";
@@ -86,6 +88,8 @@ pub struct ClaudeAccount {
     pub checked_at: Option<DateTime<Utc>>,
     /// Hoechste Auslastung von Fuenf-Stunden- und Wochenfenster; `None` heisst unbekannt.
     pub used_percent: Option<f64>,
+    pub five_hour: Option<Bucket>,
+    pub seven_day: Option<Bucket>,
     /// Modellbezogene Wochenfenster (`seven_day_<modell>`): sie sperren nur das eine Modell.
     pub scoped: Vec<ScopedWindow>,
 }
@@ -710,6 +714,14 @@ pub fn parse_claude_accounts(config: &Value) -> Result<Vec<ClaudeAccount>> {
                     .filter_map(percent)
                     .reduce(f64::max)
             });
+            let bucket = |id: &str| {
+                let window = windows?
+                    .iter()
+                    .find(|window| window_id(window) == Some(id))?;
+                Some(Bucket::new(percent(window)?, timestamp(window, "resetsAt")))
+            };
+            let five_hour = bucket("five_hour");
+            let seven_day = bucket("seven_day");
             let scoped = windows
                 .into_iter()
                 .flatten()
@@ -727,6 +739,8 @@ pub fn parse_claude_accounts(config: &Value) -> Result<Vec<ClaudeAccount>> {
                 usable: enabled && ready && authenticated,
                 checked_at: limits.and_then(|limits| timestamp(limits, "checkedAt")),
                 used_percent,
+                five_hour,
+                seven_day,
                 scoped,
             })
         })
@@ -1197,6 +1211,8 @@ mod tests {
             usable: true,
             checked_at: None,
             used_percent: base,
+            five_hour: None,
+            seven_day: None,
             scoped: scoped
                 .iter()
                 .map(|(key, used)| ScopedWindow {

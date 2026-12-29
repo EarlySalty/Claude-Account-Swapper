@@ -396,7 +396,7 @@ impl App {
 
     /// Ohne diese Bitte bliebe ein Account nach seinem Reset voll gemeldet, solange niemand die
     /// Auslastung in T3 oeffnet. Lehnt T3 ab, entscheidet der Durchlauf mit dem letzten Stand.
-    fn refresh_limits(
+    pub(crate) fn refresh_limits(
         &self,
         client: &t3::Client,
         now: u64,
@@ -538,6 +538,8 @@ mod tests {
 
     fn account(id: &str, identity: &str, used: Option<f64>) -> ClaudeAccount {
         ClaudeAccount {
+            five_hour: None,
+            seven_day: None,
             instance_id: id.to_owned(),
             identity: Some(identity.to_owned()),
             usable: true,
