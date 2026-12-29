@@ -27,6 +27,7 @@ pub struct Client {
     token_path: PathBuf,
     t3_bin: PathBuf,
     proc_root: PathBuf,
+    instances: Vec<String>,
     agent: ureq::Agent,
 }
 
@@ -52,6 +53,7 @@ pub struct ThreadSummary {
     pub last_run_completed_at: Option<DateTime<Utc>>,
     pub last_user_message_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
+    pub auto_resume_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,8 +174,14 @@ impl Client {
             token_path,
             t3_bin,
             proc_root: PathBuf::from("/proc"),
+            instances: vec![crate::homes::MAIN_INSTANCE.to_owned()],
             agent,
         }
+    }
+
+    pub(crate) fn for_instances(mut self, instances: Vec<String>) -> Self {
+        self.instances = instances;
+        self
     }
 
     pub(crate) fn shell(&self) -> Result<Value> {
@@ -198,7 +206,7 @@ impl Client {
     }
 
     pub fn claude_threads(&self) -> Result<Vec<ThreadSummary>> {
-        parse_shell(&self.shell()?)
+        parse_shell(&self.shell()?, &self.instances)
     }
 
     /// Threads, die am Nutzungslimit stehen und die noch niemand angefasst hat.
@@ -564,7 +572,7 @@ fn is_settled(thread: &Value) -> bool {
     thread.get("settledOverride").and_then(Value::as_str) == Some("settled")
 }
 
-pub fn parse_shell(value: &Value) -> Result<Vec<ThreadSummary>> {
+pub fn parse_shell(value: &Value, instances: &[String]) -> Result<Vec<ThreadSummary>> {
     let threads = value
         .get("threads")
         .and_then(Value::as_array)
@@ -575,7 +583,7 @@ pub fn parse_shell(value: &Value) -> Result<Vec<ThreadSummary>> {
             .get("providerInstanceId")
             .and_then(Value::as_str)
             .context("T3-Thread ohne providerInstanceId")?;
-        if provider == "claudeAgent"
+        if instances.iter().any(|instance| instance == provider)
             && thread.get("archivedAt").is_none_or(Value::is_null)
             && thread.get("deletedAt").is_none_or(Value::is_null)
         {
@@ -596,6 +604,7 @@ pub fn parse_shell(value: &Value) -> Result<Vec<ThreadSummary>> {
                 last_run_completed_at: timestamp(thread, "latestRunCompletedAt"),
                 last_user_message_at: timestamp(thread, "latestUserMessageAt"),
                 updated_at: timestamp(thread, "updatedAt"),
+                auto_resume_at: armed_resume(thread),
             })
         })
         .collect()
@@ -610,6 +619,19 @@ fn parked_until(thread: &Value) -> Option<DateTime<Utc>> {
     let resumes = recovery.get("autoResume").and_then(Value::as_bool) == Some(true);
     let reset = timestamp(recovery, "resetAt")?;
     (resumes && timestamp(thread, "snoozedUntil") == Some(reset)).then_some(reset)
+}
+
+fn armed_resume(thread: &Value) -> Option<DateTime<Utc>> {
+    let recovery = thread.get("limitRecovery")?;
+    let armed = recovery.get("autoResume").and_then(Value::as_bool) == Some(true)
+        && recovery
+            .get("runId")
+            .is_some_and(|run| !run.is_null() && thread.get("latestRunId") == Some(run));
+    let failed = thread.get("status").and_then(Value::as_str) == Some("failed")
+        && thread.get("lastErrorClass").and_then(Value::as_str) == Some("usage_limit");
+    (armed && (failed || parked_until(thread).is_some()))
+        .then(|| timestamp(recovery, "resetAt"))
+        .flatten()
 }
 
 pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
@@ -830,6 +852,31 @@ pub fn parse_projection(value: &Value) -> Result<ThreadDetail> {
 
 #[cfg(test)]
 mod tests {
+    fn main_instance() -> Vec<String> {
+        vec![crate::homes::MAIN_INSTANCE.to_owned()]
+    }
+
+    #[test]
+    fn threads_of_another_instance_are_listed_only_for_that_instance() {
+        let shell = json!({ "threads": [
+            { "id": "a", "providerInstanceId": "claudeAgent" },
+            { "id": "b", "providerInstanceId": "claudeAgent_second", "status": "failed",
+              "lastErrorClass": "usage_limit", "latestRunId": "r",
+              "limitRecovery": { "runId": "r", "autoResume": true, "resetAt": "2027-01-03T04:00:00Z" } }
+        ] });
+        let ids = |threads: &[super::ThreadSummary]| {
+            threads
+                .iter()
+                .map(|thread| thread.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let main = parse_shell(&shell, &main_instance()).unwrap();
+        assert_eq!(ids(&main), vec!["a"]);
+        let second = parse_shell(&shell, &["claudeAgent_second".to_owned()]).unwrap();
+        assert_eq!(ids(&second), vec!["b"]);
+        assert!(second[0].auto_resume_at.is_some());
+    }
+
     fn fake_process(root: &Path, pid: &str, args: &[&str], exe: &str) {
         let dir = root.join(pid);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1078,17 +1125,21 @@ mod tests {
             { "id": "d", "providerInstanceId": "claudeAgent", "archivedAt": "2026-10-01T00:00:00Z" },
             { "id": "e", "providerInstanceId": "claudeAgent", "settledOverride": "settled" }
         ]});
-        let Ok(threads) = parse_shell(&value) else {
+        let Ok(threads) = parse_shell(&value, &main_instance()) else {
             panic!("shell must parse");
         };
         assert_eq!(threads.len(), 3);
         assert!(!threads[1].settled);
         assert!(threads[2].settled);
-        assert!(parse_shell(&json!({})).is_err());
+        assert!(parse_shell(&json!({}), &main_instance()).is_err());
         assert!(
-            parse_shell(&json!({ "threads": [{ "providerInstanceId": "claudeAgent" }] })).is_err()
+            parse_shell(
+                &json!({ "threads": [{ "providerInstanceId": "claudeAgent" }] }),
+                &main_instance()
+            )
+            .is_err()
         );
-        assert!(parse_shell(&json!({ "threads": [{ "id": "e" }] })).is_err());
+        assert!(parse_shell(&json!({ "threads": [{ "id": "e" }] }), &main_instance()).is_err());
         assert!(threads[0].busy);
         assert!(!threads[1].busy);
         assert!(threads[1].last_run_completed_at.is_some());

@@ -65,7 +65,7 @@ fn unchecked<'a>(candidates: &[&'a ThreadSummary], checked: &Checked) -> Vec<&'a
 
 impl App {
     fn checked_path(&self) -> PathBuf {
-        self.paths.store.join(STATE_FILE)
+        self.scoped_file(STATE_FILE)
     }
 
     fn load_checked(&self) -> Result<Checked> {
@@ -220,6 +220,7 @@ mod tests {
 
     fn thread(idle_minutes: i64, now: DateTime<Utc>) -> ThreadSummary {
         ThreadSummary {
+            auto_resume_at: None,
             id: "t".to_owned(),
             busy: false,
             settled: false,

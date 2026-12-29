@@ -28,6 +28,7 @@ const MAPPING_SLACK_SECONDS: i64 = 10 * 60;
 const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 const TRANSCRIPT_HEAD_BYTES: u64 = 64 * 1024;
 const RESUME_GRACE_SECONDS: u64 = 30 * 60;
+const T3_RESUME_LEAD_SECONDS: i64 = 2 * 60;
 const T3_RESUME_SETTLE_MS: u64 = 2 * 60 * 1000;
 const RESET_NEAR_SECONDS: i64 = 60 * 60;
 const COMPACTING_MARKER_SECONDS: u64 = 30 * 60;
@@ -1097,6 +1098,13 @@ fn settling(since_ms: u64, now: u64) -> bool {
     now.saturating_mul(1000) < since_ms.saturating_add(T3_RESUME_SETTLE_MS)
 }
 
+fn t3_resumes_now(thread: &ThreadSummary, now: DateTime<Utc>) -> bool {
+    thread.auto_resume_at.is_some_and(|reset| {
+        let since_reset = now.signed_duration_since(reset).num_seconds();
+        (-T3_RESUME_LEAD_SECONDS..RESUME_GRACE_SECONDS as i64).contains(&since_reset)
+    })
+}
+
 fn grace_over(state: &LimitState, now: u64) -> bool {
     state
         .released_at
@@ -1105,7 +1113,7 @@ fn grace_over(state: &LimitState, now: u64) -> bool {
 
 impl App {
     fn limit_state_path(&self) -> PathBuf {
-        self.paths.store.join(STATE_FILE)
+        self.scoped_file(STATE_FILE)
     }
 
     pub fn load_limit_state(&self) -> Result<LimitState> {
@@ -1142,6 +1150,13 @@ impl App {
         self.load_limit_state()
             .ok()
             .is_none_or(|state| state.active)
+            || self.account.is_some() && !self.account_can_spend()
+    }
+
+    fn account_can_spend(&self) -> bool {
+        let key = self.account_key();
+        self.cached_levels_for(key.as_deref())
+            .is_ok_and(|levels| may_spend(&self.load_config(), &levels, key.as_deref()))
     }
 
     pub(crate) fn check_config_file(&self) -> Result<()> {
@@ -1178,6 +1193,14 @@ impl App {
     }
 
     pub fn hook(&self, input: &str) -> Result<Option<String>> {
+        match self.hook_home()? {
+            Some(_) if !is_t3_entrypoint(std::env::var(ENTRYPOINT_ENV).ok().as_deref()) => Ok(None),
+            Some(home) => home.hook_here(input),
+            None => self.hook_here(input),
+        }
+    }
+
+    fn hook_here(&self, input: &str) -> Result<Option<String>> {
         let state = self.load_limit_state()?;
         let mut input: HookInput =
             serde_json::from_str(input).context("Hook-Eingabe ist kein JSON")?;
@@ -1222,7 +1245,7 @@ impl App {
         self.check_config_file()?;
         let config = self.load_config();
         if config.limit_compact.enabled {
-            let active = self.hook_identity();
+            let active = self.account_key().or_else(|| self.hook_identity());
             let levels = self.cached_levels_for(active.as_deref())?;
             let verdict = verdict(&config, &levels, active.as_deref());
             self.enter_or_release(&config, &levels, &verdict, unix_timestamp()?)?;
@@ -1250,7 +1273,7 @@ impl App {
                 }
             }
         } else {
-            self.hook_identity()
+            self.account_key().or_else(|| self.hook_identity())
         };
         let levels = self.cached_levels_for(active.as_deref())?;
         Ok(still_blocked(&config, &levels, || active))
@@ -1308,6 +1331,7 @@ impl App {
             self.paths.store.join(TOKEN_FILE),
             home.join(".local/bin/t3"),
         )
+        .for_instances(self.instances())
     }
 
     fn pool_burn(&self, levels: &[Level], now: u64) -> Option<f64> {
@@ -1319,11 +1343,20 @@ impl App {
     }
 
     fn cached_levels(&self) -> Result<Vec<Level>> {
-        let active = self.active_profile_name_memoized(None);
+        let active = self.limit_identity();
         self.cached_levels_for(active.as_deref())
     }
 
+    fn limit_identity(&self) -> Option<String> {
+        self.account_key()
+            .or_else(|| self.active_profile_name_memoized(None))
+    }
+
     fn cached_levels_for(&self, active: Option<&str>) -> Result<Vec<Level>> {
+        if let Some(key) = self.account_key() {
+            let candidate = self.account_candidate(unix_timestamp()?);
+            return Ok(vec![(key, candidate)]);
+        }
         let mut profiles = self.load_profiles()?;
         profiles.sort_by_key(|profile| active != Some(profile.name.as_str()));
         let mut identities = HashSet::new();
@@ -1449,10 +1482,10 @@ impl App {
         let limit = &config.limit_compact;
         let levels = self.cached_levels()?;
         let before = self.load_limit_state()?;
-        if limit.enabled && !limit.force && before.active {
+        if self.account.is_none() && limit.enabled && !limit.force && before.active {
             self.switch_for_resume(config, &levels, spoken);
         }
-        let active_profile = self.active_profile_name_memoized(None);
+        let active_profile = self.limit_identity();
         let verdict = verdict(config, &levels, active_profile.as_deref());
         let now = unix_timestamp()?;
         self.enter_or_release(config, &levels, &verdict, now)?;
@@ -1879,7 +1912,8 @@ impl App {
         };
         let Some(thread) = threads.iter().find(|thread| thread.id == thread_id) else {
             return Ok(Outcome::Done(format!(
-                "nicht fortgesetzt: Thread {thread_id} ist archiviert oder geloescht"
+                "nicht fortgesetzt: Thread {thread_id} ist archiviert, geloescht oder laeuft \
+                 jetzt auf einem anderen Konto"
             )));
         };
         let detail = rpc.thread_detail(thread_id)?;
@@ -1892,6 +1926,9 @@ impl App {
             return Ok(Outcome::Done(format!(
                 "wurde in Thread {thread_id} schon fortgesetzt"
             )));
+        }
+        if t3_resumes_now(thread, Utc::now()) {
+            return Ok(Outcome::Pending);
         }
         let released_ms = state.released_at.unwrap_or(0).saturating_mul(1000);
         if settling(stopped_at_ms.max(released_ms), now) || thread.busy {
@@ -2228,6 +2265,7 @@ mod tests {
             ..LimitState::default()
         };
         let mut thread = ThreadSummary {
+            auto_resume_at: None,
             id: "thread".to_owned(),
             busy: false,
             settled: false,
@@ -3553,6 +3591,7 @@ mod tests {
         let limit = LimitCompact::default();
         let now = Utc::now();
         let thread = |minutes_ago: i64, busy: bool| ThreadSummary {
+            auto_resume_at: None,
             id: "t".to_owned(),
             busy,
             settled: false,

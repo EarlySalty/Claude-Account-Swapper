@@ -243,6 +243,16 @@ Hat T3 mehrere Claude-Instanzen mit verschiedenen Logins (Einstellungen → Prov
 - Standard ist aus. Jede Fortsetzung steht im Journal (`T3-Failover: ...`), Fehler stehen ebenfalls dort. Wartet ein Thread, weil kein Account frei ist, die Versuche verbraucht sind oder T3 nach einer Fortsetzung keinen Lauf begonnen hat, steht das einmal mit Grund und Reset im Journal und laufend in der Ausgabe von `claude-account limit-compact`.
 
 
+### Mehrere Claude-Instanzen in T3
+
+Limit-Pause, Kompaktieren und Fortsetzen gelten für jede Claude-Instanz, die in den T3-Einstellungen steht. Instanzen ohne eigenes `homePath` nutzen wie bisher `~/.claude` und den Account-Pool. Jeder weitere Ordner hat einen eigenen Login:
+
+- Beurteilt wird nur dieser Account, mit den Zahlen aus T3 oder aus dem gespeicherten Profil desselben Logins. Pause und Merker liegen getrennt je Ordner (`limit-compact-<ordner>.json`). Gibt es keine frischen Zahlen, wird nicht pausiert und nichts geschickt.
+- Dort wechselt nie automatisch der Account, und es gibt keinen Fenster-Ping.
+- Sitzungen, die nicht aus T3 kommen, hält die Limit-Pause in diesen Ordnern nicht an.
+- Der Dienst verlinkt `settings.json`, `CLAUDE.md`, `agents`, `commands`, `output-styles` und eigene Skills aus `~/.claude` dorthin. Vorhandene eigene Dateien bleiben stehen und werden im Journal genannt.
+- Setzt T3 einen Thread beim Reset selbst fort, wartet der Switcher und schickt keine zweite Fortsetzung.
+
 ### Das Fenster von selbst eroeffnen
 
 Das Fuenf-Stunden-Fenster beginnt nicht mit dem Reset, sondern mit der ersten Anfrage danach. Wer erst Stunden spaeter wieder etwas tippt, verschiebt seine ganzen fuenf Stunden nach hinten. Der Fenster-Ping nimmt das ab:

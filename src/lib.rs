@@ -21,6 +21,7 @@ pub mod config;
 pub mod distributor;
 pub mod failover;
 pub mod forecast;
+mod homes;
 pub mod idle_compact;
 pub mod jobs;
 pub mod limit;
@@ -364,6 +365,9 @@ pub struct App {
     error_memo: Arc<Mutex<HashMap<String, String>>>,
     t3_memo: Arc<Mutex<Option<T3Memo>>>,
     t3_spoken: Arc<Mutex<HashMap<String, String>>>,
+    layout: Option<homes::Layout>,
+    account: Option<homes::Home>,
+    home_spoken: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
 }
 
 struct LiveAccountMemo {
@@ -395,7 +399,9 @@ impl App {
     }
 
     pub fn discover() -> Result<Self> {
-        Ok(Self::with_paths(Paths::discover()?))
+        let mut app = Self::with_paths(Paths::discover()?);
+        app.layout = env::var_os("HOME").map(|home| homes::Layout::of(Path::new(&home)));
+        Ok(app)
     }
 
     fn with_paths(paths: Paths) -> Self {
@@ -406,6 +412,9 @@ impl App {
             error_memo: Arc::new(Mutex::new(HashMap::new())),
             t3_memo: Arc::new(Mutex::new(None)),
             t3_spoken: Arc::new(Mutex::new(HashMap::new())),
+            layout: None,
+            account: None,
+            home_spoken: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2873,6 +2882,12 @@ impl App {
     /// zurueck - und weil die Standardwerte alle Automatik *aus* schalten, tut er dann lieber
     /// nichts, als das Falsche.
     pub fn load_config(&self) -> Config {
+        let mut config = self.stored_config();
+        config.auto_switch &= self.account.is_none();
+        config
+    }
+
+    fn stored_config(&self) -> Config {
         match fs::read_to_string(self.config_path()) {
             Ok(text) => match Config::parse(&text) {
                 Ok(config) => config,
@@ -3670,6 +3685,7 @@ impl App {
         self.subagent_compact_tick(spoken);
         self.idle_compact_tick(spoken);
         self.failover_tick(spoken);
+        self.separate_homes_tick(spoken);
         switched?;
         if config.ping.enabled {
             match self.ping_idle_profiles(config, spoken) {

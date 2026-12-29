@@ -1,5 +1,11 @@
 # Changelog
 
+## #18: Limit-Pause und Hooks gelten für jede Claude-Instanz in T3
+
+Bisher galt die Automatik nur für die erste Claude-Instanz. Threads einer zweiten Instanz mit eigenem `homePath` wurden weder kompaktiert noch fortgesetzt, und in ihrem Ordner lief gar kein Hook. Jetzt wird jede Claude-Instanz aus den T3-Einstellungen betreut und nach dem Account beurteilt, mit dem sie angemeldet ist. Ein Account am Limit hält keine Sitzungen eines anderen mehr an.
+
+Der Hintergrunddienst verlinkt außerdem `settings.json`, `CLAUDE.md`, Agents, Befehle, Ausgabestile und eigene Skills in jeden weiteren Ordner. Eine dort vorhandene eigene Datei bleibt stehen und wird im Journal genannt.
+
 ## #17: Auslastung kommt aus T3, und T3-Sitzungen laufen wieder in T3 weiter
 
 Der Switcher fragte die Auslastung nur selbst bei Anthropic ab. Wurde er dabei gedrosselt oder verworfen, standen Limit-Pause und Prognose stundenlang ohne Zahlen da, ohne dass es jemand merkte. Accounts, die auch T3 kennt, werden jetzt mit den Zahlen aus T3 geführt; nur für alle anderen fragt der Switcher selbst. Kommt 30 Minuten lang von keiner Seite etwas, steht das in `claude-account limit-compact`, im Webpanel und einmal im Journal.

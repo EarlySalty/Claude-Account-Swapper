@@ -130,7 +130,7 @@ fn remove_if_unchanged(marks: &mut Marks, session: &str, seen: &Mark) {
 
 impl App {
     fn marks_path(&self) -> PathBuf {
-        self.paths.store.join(STATE_FILE)
+        self.scoped_file(STATE_FILE)
     }
 
     fn load_marks(&self) -> Result<Marks> {
@@ -165,8 +165,10 @@ impl App {
         if !is_t3_entrypoint(std::env::var(ENTRYPOINT_ENV).ok().as_deref()) {
             return Ok(());
         }
-        self.check_config_file()?;
-        let limit = self.load_config().limit_compact;
+        let home = self.hook_home()?;
+        let app = home.as_ref().unwrap_or(self);
+        app.check_config_file()?;
+        let limit = app.load_config().limit_compact;
         if !limit.after_subagent || !in_scope(&input.session_id, &limit) {
             return Ok(());
         }
@@ -174,7 +176,7 @@ impl App {
             return Ok(());
         }
         let now = unix_millis()?;
-        self.update_marks(|marks| {
+        app.update_marks(|marks| {
             marks.sessions.insert(
                 input.session_id.clone(),
                 Mark {
@@ -356,6 +358,7 @@ mod tests {
 
     fn thread(busy: bool, completed_ms: Option<i64>) -> ThreadSummary {
         ThreadSummary {
+            auto_resume_at: None,
             id: "t".to_owned(),
             busy,
             settled: false,
