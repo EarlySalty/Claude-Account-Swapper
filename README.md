@@ -236,8 +236,8 @@ Hat T3 mehrere Claude-Instanzen mit verschiedenen Logins (Einstellungen → Prov
 
 - Gemessen wird mit dem, was T3 je Instanz veroeffentlicht (Fuenf-Stunden- und Wochenfenster sowie das Wochenfenster des Modells, das der Thread nutzt, ab `--threshold`, Standard 97 %; ein volles Fenster eines anderen Modells sperrt nicht), nicht mit den Tokens des Swappers. So geraten sich der Login in einem eigenen `homePath` und die Profile des Swappers nicht ins Gehege.
 - Instanzen mit demselben Login (gleiche E-Mail und Workspace) teilen ein Kontingent; zwischen ihnen wird nie gewechselt. Bleibt die eigene Instanz nach dem Scheitern frei gemeldet (der Swapper hat den Login getauscht oder das Fenster ist zurueck), laeuft der Thread dort weiter.
-- Nur Threads, die in den letzten `--failover-window-minutes` (Standard 30) gescheitert sind, nichts Offenes erwarten und nicht erledigt sind. Pro Durchlauf bekommt jeder Login hoechstens einen Thread, damit ein Schub nicht ein Konto in Minuten leert; ein Thread geht nie zurueck auf eine Instanz, auf der er schon einmal gescheitert ist (sechs Stunden lang). Hoechstens drei Versuche je Thread in sechs Stunden, auch ueber neue Laeufe hinweg. Ist `--scope-session` gesetzt, wirkt der Failover nur auf Threads mit einer der gelisteten Sitzungen.
-- Standard ist aus. Jede Entscheidung steht einmal im Journal (`T3-Failover: ...`).
+- Nur Threads, die in den letzten `--failover-window-minutes` (Standard 30) gescheitert sind, nichts Offenes erwarten und nicht erledigt sind. Pro Durchlauf bekommt jeder Login hoechstens einen Thread, damit ein Schub nicht ein Konto in Minuten leert; ein Thread wird sechs Stunden lang nicht erneut auf einer Instanz fortgesetzt, von der aus er schon fortgesetzt wurde. Hoechstens drei Versuche je Thread in sechs Stunden, auch ueber neue Laeufe hinweg. Ist `--scope-session` gesetzt, wirkt der Failover nur auf Threads mit einer der gelisteten Sitzungen.
+- Standard ist aus. Jede Fortsetzung steht im Journal (`T3-Failover: ...`), Fehler stehen ebenfalls dort. Findet sich kein Ziel, entsteht keine Zeile.
 
 
 ### Das Fenster von selbst eroeffnen
