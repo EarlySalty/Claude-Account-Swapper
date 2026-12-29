@@ -164,6 +164,8 @@ Manuell: `claude-account keepalive`. Abschalten: `watch --no-keepalive`. Ein ber
 
 ### Bei vollem Limit selbst wechseln
 
+Kennt T3 denselben Login samt Organisation, nimmt der Switcher die von T3 gemessenen Zahlen (hoechstens zehn Minuten alt) und fragt die Auslastungs-API nur sonst. Fehlen die Zahlen eines Accounts laenger als 30 Minuten, melden das `claude-account limit-compact`, das Webpanel und einmal das Journal.
+
 Anthropic meldet die Auslastung zum Login, nicht zum Geraet. Damit laesst sich auch die Auslastung eines Accounts lesen, der gerade nicht aktiv ist — und genau das macht einen Wechsel moeglich, bevor die Arbeit steht. Die Abfrage verbraucht selbst kein Kontingent.
 
 Der automatische Wechsel ist **standardmaessig aus**: er greift in laufende Sitzungen ein, und das gehoert eingeschaltet, nicht vorausgesetzt. Eingeschaltet wird er in den Einstellungen: `claude-account config --auto-switch on`, im Menue oder im Webpanel. Der Dienst liest die Einstellungen bei jeder Pruefung neu, ein Neustart ist nicht noetig. `watch --auto-switch` schaltet ihn nur ein, solange die Einstellungen den Auto-Wechsel nicht selbst festlegen; danach gilt allein die Datei. Auch bei ausgeschaltetem Wechsel laedt der Dienst jede Minute die Auslastung aller Accounts. Das haelt die Anzeige samt Reset-Zeiten aktuell und frischt dabei den Login untaetiger Accounts auf, bevor sein Access-Token ablaeuft; ein spaeterer Wechsel muss ihn dann nicht erst pruefen und geht sofort. Mit `watch --no-keepalive` unterbleibt diese Auffrischung: die Auslastung wird dann nur mit noch gueltigem Access-Token geladen.
@@ -262,6 +264,8 @@ claude-account job add "Räum die offenen TODOs im Repo auf" --cwd ~/Documents/p
 claude-account job add "Kurzer Statusbericht" --repeat
 claude-account job resume 3f2a1b90-... --prompt "Mach da weiter, wo du aufgehoert hast."
 ```
+
+Eine Fortsetzung laeuft mit `--allow-account-switch`, also auch mit dem inzwischen aktiven Login. Gibt es die Sitzung nicht mehr, wird die Aufgabe abgeschaltet.
 
 Eine Aufgabe laeuft als `claude -p` im angegebenen Verzeichnis, ohne Rueckfragen (`--allow-permissions` schaltet das ab), und wartet auf ein freies Fuenf-Stunden-Fenster. Eine haengende Aufgabe wird spaetestens nach fuenf Stunden beendet. Ihre komplette Ausgabe steht in `~/.claude-account-switcher/jobs/<id>.log`, das Ergebnis in der Aufgabe selbst.
 

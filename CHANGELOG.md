@@ -1,5 +1,11 @@
 # Changelog
 
+## #17: Auslastung kommt aus T3, und T3-Sitzungen laufen wieder in T3 weiter
+
+Der Switcher fragte die Auslastung nur selbst bei Anthropic ab. Wurde er dabei gedrosselt oder verworfen, standen Limit-Pause und Prognose stundenlang ohne Zahlen da, ohne dass es jemand merkte. Accounts, die auch T3 kennt, werden jetzt mit den Zahlen aus T3 geführt; nur für alle anderen fragt der Switcher selbst. Kommt 30 Minuten lang von keiner Seite etwas, steht das in `claude-account limit-compact`, im Webpanel und einmal im Journal.
+
+Außerdem erkennt der Switcher Sitzungen aus T3 Code wieder. Nach einer Limit-Pause setzt er sie jetzt im richtigen T3-Thread fort, statt sie unsichtbar im Hintergrund ein zweites Mal zu starten. Damit läuft auch das Kompaktieren nach einem Subagent wieder. Aufträge, deren Sitzung es nicht mehr gibt, werden abgeschaltet statt in jedem Fenster neu versucht, und eine Fortsetzung funktioniert auch nach einem Account-Wechsel.
+
 ## #16: Am Limit wartende Threads laufen weiter, sobald irgendein Account frei wird
 
 Waren alle Accounts gleichzeitig leer, gab der Failover einen Thread nach 30 Minuten still auf. Wurde danach ein Account wieder frei, blieb der Thread trotzdem bis zum Reset seines eigenen Accounts stehen, im schlimmsten Fall Tage. Eigenständige Threads werden jetzt bis zu ihrem eigenen Reset weiter beobachtet, und ein Account, dessen Limit zurückgesetzt wurde, kommt sofort wieder in Frage, auch wenn der Thread dort schon einmal gescheitert ist. Auch Threads, bei denen nach dem Limit noch ein Hintergrundbefehl endete, werden erkannt. Wer wartet, steht mit Grund im Journal und in `claude-account limit-compact`.
