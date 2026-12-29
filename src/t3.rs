@@ -463,6 +463,12 @@ impl Rpc {
         .map(|_| ())
     }
 
+    /// T3 misst Kontingente nur auf Anfrage; `server.getConfig` liefert den letzten Stand.
+    pub fn refresh_limits(&mut self) -> Result<()> {
+        self.call("server.refreshProviders", json!({ "limitsOnly": true }))
+            .map(|_| ())
+    }
+
     pub fn claude_accounts(&mut self) -> Result<Vec<ClaudeAccount>> {
         let config = self.call("server.getConfig", json!({}))?;
         parse_claude_accounts(&config)

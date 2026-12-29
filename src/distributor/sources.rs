@@ -85,13 +85,7 @@ pub struct LiveSources {
 
 impl Sources for LiveSources {
     fn refresh_limits(&self) -> Result<()> {
-        self.client
-            .connect()?
-            .call(
-                "server.refreshProviders",
-                serde_json::json!({ "limitsOnly": true }),
-            )
-            .map(|_| ())
+        self.client.connect()?.refresh_limits()
     }
 
     fn t3_config(&self) -> Result<Value> {

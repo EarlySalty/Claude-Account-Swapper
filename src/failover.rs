@@ -26,8 +26,10 @@ const STATE_FILE: &str = "t3-failover.json";
 const LOCK_FILE: &str = ".t3-failover.lock";
 const TICK_LOCK_FILE: &str = ".t3-failover-tick.lock";
 const SPOKEN_KEY: &str = "t3-failover";
+const REFRESH_KEY: &str = "t3-failover-refresh";
 const WAITING_KEY: &str = "t3-failover-waiting:";
 const MIN_PASS_SPACING_SECONDS: u64 = 20;
+const REFRESH_SPACING_SECONDS: u64 = 5 * 60;
 const MAX_ATTEMPTS: u32 = 3;
 const TRIED_MEMORY_SECONDS: u64 = 6 * 60 * 60;
 const KEEP_ENTRY_SECONDS: u64 = 24 * 60 * 60;
@@ -37,6 +39,8 @@ const UNCONFIRMED_AFTER_SECONDS: u64 = 60;
 #[serde(default)]
 pub struct FailoverState {
     pub last_pass: u64,
+    /// Letzte Bitte an T3, die Kontingente neu zu messen.
+    pub last_refresh: u64,
     pub threads: BTreeMap<String, Entry>,
     /// Threads, die gerade am Limit stehen und nicht weiterlaufen, mit dem Grund.
     pub waiting: BTreeMap<String, String>,
@@ -52,7 +56,8 @@ pub struct Entry {
     pub last_at: u64,
     /// Instanzen, auf denen dieser Thread schon am Limit gescheitert ist, mit dem Zeitpunkt.
     pub tried: BTreeMap<String, u64>,
-    /// Reset des Limits, an dem der Thread auf der Instanz gescheitert ist.
+    /// Reset des Limits, an dem der Thread auf der Instanz gescheitert ist. Nur gesetzt, wenn
+    /// er bei der Fortsetzung noch bevorstand; ein vergangener Reset gibt nichts mehr frei.
     pub tried_until: BTreeMap<String, u64>,
 }
 
@@ -62,6 +67,7 @@ impl Entry {
         match thread
             .reset_at
             .and_then(|reset| u64::try_from(reset.timestamp()).ok())
+            .filter(|reset| *reset > now)
         {
             Some(reset) => {
                 self.tried_until.insert(thread.instance_id.clone(), reset);
@@ -361,6 +367,7 @@ impl App {
         if threads.is_empty() {
             return self.report_waiting(BTreeMap::new(), spoken);
         }
+        self.refresh_limits(&client, now, spoken)?;
         let mut rpc = client.connect()?;
         let accounts = rpc.claude_accounts()?;
         let mut taken: HashSet<String> = HashSet::new();
@@ -385,6 +392,31 @@ impl App {
             }
         }
         self.report_waiting(waiting, spoken)
+    }
+
+    /// Ohne diese Bitte bliebe ein Account nach seinem Reset voll gemeldet, solange niemand die
+    /// Auslastung in T3 oeffnet. Lehnt T3 ab, entscheidet der Durchlauf mit dem letzten Stand.
+    fn refresh_limits(
+        &self,
+        client: &t3::Client,
+        now: u64,
+        spoken: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        if now.saturating_sub(self.load_failover()?.last_refresh) < REFRESH_SPACING_SECONDS {
+            return Ok(());
+        }
+        self.update_failover(|state| state.last_refresh = now)?;
+        match client.connect().and_then(|mut rpc| rpc.refresh_limits()) {
+            Ok(()) => {
+                spoken.remove(REFRESH_KEY);
+            }
+            Err(error) => log_once(
+                spoken,
+                REFRESH_KEY,
+                &format!("T3-Failover: T3 misst die Kontingente nicht neu: {error:#}"),
+            ),
+        }
+        Ok(())
     }
 
     fn report_waiting(
@@ -440,6 +472,16 @@ impl App {
             Err(hold) => return Ok(held(hold, thread, now)),
         };
         let Some(target) = choose(thread, accounts, &entry.tried, limit.threshold, taken) else {
+            let next_pass = choose(
+                thread,
+                accounts,
+                &entry.tried,
+                limit.threshold,
+                &HashSet::new(),
+            );
+            if next_pass.is_some() {
+                return Ok(Outcome::Settled);
+            }
             return Ok(Outcome::Waiting(waiting_text(
                 thread,
                 "kein anderer Claude-Account mit freiem Kontingent",
@@ -858,6 +900,35 @@ mod tests {
             target("2026-12-29T20:10:30Z", after).as_deref(),
             Some("main")
         );
+    }
+
+    #[test]
+    fn a_thread_that_fails_again_after_the_reset_moves_on_instead_of_retrying() {
+        let failed = |run: &str, time: &str| limited("main", run, time, "2026-12-29T15:00:00Z");
+        let accounts = |checked: &str| {
+            [
+                measured("main", 1.0, checked),
+                measured("second", 40.0, checked),
+            ]
+        };
+        let first = failed("run-1", "2026-12-29T14:50:00Z");
+        let now = "2026-12-29T15:05:00Z";
+        let Ok(mut entry) = next_attempt(None, &first, &accounts(now), seconds(now)) else {
+            panic!("first attempt must be possible");
+        };
+        let chosen = choose(&first, &accounts(now), &entry.tried, 97.0, &HashSet::new());
+        assert_eq!(chosen.as_deref(), Some("main"));
+        entry.done = true;
+        entry.last_at = seconds(now);
+        entry.remember_failure(&first, entry.last_at);
+
+        let again = failed("run-2", "2026-12-29T15:06:00Z");
+        let now = "2026-12-29T15:07:00Z";
+        let Ok(next) = next_attempt(Some(&entry), &again, &accounts(now), seconds(now)) else {
+            panic!("second attempt must be possible");
+        };
+        let chosen = choose(&again, &accounts(now), &next.tried, 97.0, &HashSet::new());
+        assert_eq!(chosen.as_deref(), Some("second"));
     }
 
     #[test]
