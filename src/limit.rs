@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, LimitCompact};
 use crate::forecast;
 use crate::jobs::{ContinuationGuard, JobKind};
-use crate::t3::{self, ThreadSummary};
+use crate::t3::{self, ENTRYPOINT_ENV, ThreadSummary, is_t3_entrypoint};
 use crate::usage::Candidate;
 use crate::{App, JobOptions, log_event, log_once, log_problem, unix_millis, unix_timestamp};
 
@@ -32,8 +32,6 @@ const T3_RESUME_SETTLE_MS: u64 = 2 * 60 * 1000;
 const RESET_NEAR_SECONDS: i64 = 60 * 60;
 const COMPACTING_MARKER_SECONDS: u64 = 30 * 60;
 const TODO_FILE: &str = "TODO.md";
-const T3_ENTRYPOINT: &str = "sdk-ts";
-const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -538,7 +536,7 @@ fn runs_in_t3(parked: &Parked) -> bool {
             .as_deref()
             .and_then(entrypoint_from_transcript)
     });
-    entrypoint.as_deref() == Some(T3_ENTRYPOINT)
+    is_t3_entrypoint(entrypoint.as_deref())
 }
 
 fn hook_reply_with(
@@ -3571,5 +3569,16 @@ mod tests {
             ..thread(10, false)
         };
         assert!(!warm_candidate(&settled, &limit, now));
+    }
+
+    #[test]
+    fn a_session_t3_code_started_belongs_to_t3() {
+        for (entrypoint, expected) in [("t3-code", true), ("sdk-ts", true), ("cli", false)] {
+            let parked = Parked {
+                entrypoint: Some(entrypoint.to_owned()),
+                ..Parked::default()
+            };
+            assert_eq!(is_t3_session(&parked), expected, "{entrypoint}");
+        }
     }
 }

@@ -8,7 +8,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LimitCompact;
-use crate::t3::{self, ThreadSummary};
+use crate::t3::{self, ENTRYPOINT_ENV, ThreadSummary, is_t3_entrypoint};
 use crate::{App, log_event, log_once, unix_millis};
 
 const STATE_FILE: &str = "subagent-compact.json";
@@ -18,8 +18,6 @@ const COMPACT_COMMAND: &str = "/compact";
 const MARK_MAX_AGE_MS: u64 = 3 * 60 * 60 * 1000;
 const MAPPING_SLACK_MS: i64 = 10 * 60 * 1000;
 const SPAWN_TOOLS: [&str; 4] = ["agent", "task", "spawn_subagent", "delegate_task"];
-const T3_ENTRYPOINT: &str = "sdk-ts";
-const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
 const SPOKEN_KEY: &str = "subagent-compact";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -164,7 +162,7 @@ impl App {
         if !is_parent_spawn(&input) {
             return Ok(());
         }
-        if std::env::var(ENTRYPOINT_ENV).ok().as_deref() != Some(T3_ENTRYPOINT) {
+        if !is_t3_entrypoint(std::env::var(ENTRYPOINT_ENV).ok().as_deref()) {
             return Ok(());
         }
         self.check_config_file()?;

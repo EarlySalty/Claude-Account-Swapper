@@ -144,6 +144,12 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+pub(crate) const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
+
+pub(crate) fn is_t3_entrypoint(value: Option<&str>) -> bool {
+    matches!(value, Some("t3-code" | "sdk-ts"))
+}
+
 pub fn is_rejection(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Rejected>().is_some()
 }

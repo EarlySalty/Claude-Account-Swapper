@@ -3146,6 +3146,25 @@ impl App {
         Ok(())
     }
 
+    fn session_is_gone(&self, job: &Job) -> bool {
+        let Some(id) = job.session_id() else {
+            return false;
+        };
+        match &job.continuation_guard {
+            Some(guard) => !guard.transcript.exists(),
+            None => !self.has_transcript(id),
+        }
+    }
+
+    fn has_transcript(&self, id: &str) -> bool {
+        let name = format!("{id}.jsonl");
+        fs::read_dir(self.sessions_dir()).is_ok_and(|projects| {
+            projects
+                .flatten()
+                .any(|project| project.path().join(&name).is_file())
+        })
+    }
+
     // ---- Ausfuehrung ----
 
     /// Startet Claude fuer eine Aufgabe und schreibt das Ergebnis in die Aufgabe zurueck.
@@ -3171,6 +3190,16 @@ impl App {
                 "Aufgabe [{}] abgeschaltet: Arbeitsverzeichnis fehlt ({})",
                 job.id,
                 job.cwd.display()
+            ));
+            return self.write_job(&job).map(|()| false);
+        }
+
+        if self.session_is_gone(&job) {
+            job.enabled = false;
+            job.last_status = Some("nicht gestartet: die Sitzung gibt es nicht mehr".to_owned());
+            log_problem(&format!(
+                "Aufgabe [{}] abgeschaltet: die Sitzung gibt es nicht mehr",
+                job.id
             ));
             return self.write_job(&job).map(|()| false);
         }
@@ -3201,7 +3230,8 @@ impl App {
         if let Some(session_id) = job.session_id() {
             args.push("--resume".to_owned());
             args.push(session_id.to_owned());
-            label.push_str(&format!(" --resume {session_id}"));
+            args.push("--allow-account-switch".to_owned());
+            label.push_str(&format!(" --resume {session_id} --allow-account-switch"));
         }
         if let Some(model) = &job.model {
             args.push("--model".to_owned());

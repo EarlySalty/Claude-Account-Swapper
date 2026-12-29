@@ -2791,6 +2791,9 @@ fn a_job_runs_with_its_own_prompt_in_its_own_directory() {
 #[test]
 fn a_resume_job_hands_the_session_id_to_claude() {
     let harness = harness_with_two_accounts();
+    let project = harness.home.join(".claude/projects/p");
+    fs::create_dir_all(&project).expect("Projektordner");
+    fs::write(project.join("abc-123.jsonl"), "").expect("Sitzung");
     assert_success(&harness.run(&[
         "job",
         "resume",
@@ -2811,6 +2814,7 @@ fn a_resume_job_hands_the_session_id_to_claude() {
     let calls = harness.recorded_calls();
     assert!(calls.contains("ARG=--resume"), "{calls}");
     assert!(calls.contains("ARG=abc-123"), "{calls}");
+    assert!(calls.contains("ARG=--allow-account-switch"), "{calls}");
     assert!(calls.contains("ARG=Mach weiter"), "{calls}");
 }
 
@@ -2947,6 +2951,36 @@ fn a_job_without_its_directory_is_switched_off_with_a_reason() {
             .as_str()
             .expect("Status")
             .contains("Arbeitsverzeichnis fehlt"),
+        "{job}"
+    );
+}
+
+#[test]
+fn a_job_whose_session_is_gone_is_switched_off_without_starting_claude() {
+    let harness = harness_with_two_accounts();
+    assert_success(&harness.run(&[
+        "job",
+        "resume",
+        "0141b2f3-9f30-4581-8f57-8536a357d8ef",
+        "--cwd",
+        harness.home.to_str().expect("Pfad"),
+    ]));
+
+    let output = harness
+        .command_recording()
+        .args(["job", "run", "0001"])
+        .output()
+        .expect("job run");
+    assert!(!output.status.success());
+    assert!(harness.recorded_calls().is_empty());
+
+    let job = harness.read_job("0001");
+    assert_eq!(job["enabled"], json!(false), "{job}");
+    assert!(
+        job["last_status"]
+            .as_str()
+            .expect("Status")
+            .contains("die Sitzung gibt es nicht mehr"),
         "{job}"
     );
 }

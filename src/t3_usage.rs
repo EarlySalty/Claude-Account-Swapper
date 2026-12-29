@@ -6,8 +6,9 @@ use chrono::Utc;
 use crate::t3::ClaudeAccount;
 use crate::usage::{self, Bucket, CachedUsage, Usage};
 use crate::{
-    App, Profile, SubscriptionInactive, USAGE_CACHE_MAX_AGE_SECONDS, atomic_write, limit, log_once,
-    log_problem, needs_refresh, read_access_token, unix_timestamp, usage_identity,
+    App, PACING_CACHE_MAX_AGE_SECONDS, Profile, SubscriptionInactive, USAGE_CACHE_MAX_AGE_SECONDS,
+    atomic_write, limit, log_once, log_problem, needs_refresh, read_access_token, unix_timestamp,
+    usage_identity,
 };
 
 const ACCOUNTS_MEMO: Duration = Duration::from_secs(30);
@@ -22,7 +23,10 @@ struct Measurement {
 
 fn measurement_for(profile: &Profile, accounts: &[ClaudeAccount], now: u64) -> Option<Measurement> {
     let email = profile.email.trim();
-    let org = profile.org_id.as_deref().map(str::trim).unwrap_or_default();
+    let org = profile.org_id.as_deref().map(str::trim)?;
+    if email.is_empty() || org.is_empty() {
+        return None;
+    }
     accounts
         .iter()
         .filter(|account| {
@@ -31,7 +35,7 @@ fn measurement_for(profile: &Profile, accounts: &[ClaudeAccount], now: u64) -> O
                 .as_deref()
                 .and_then(|identity| identity.rsplit_once('|'))
                 .is_some_and(|(known, workspace)| {
-                    !email.is_empty() && known.eq_ignore_ascii_case(email) && workspace == org
+                    known.eq_ignore_ascii_case(email) && workspace == org
                 })
         })
         .filter_map(|account| {
@@ -48,6 +52,22 @@ fn measurement_for(profile: &Profile, accounts: &[ClaudeAccount], now: u64) -> O
 
 impl App {
     pub(crate) fn usage_from_t3(&self, profile: &Profile) -> Result<Option<Usage>> {
+        match self.measured_by_t3(profile) {
+            Err(error) if error.downcast_ref::<SubscriptionInactive>().is_none() => {
+                self.log_t3_problem(&format!("Auslastung aus T3 nicht nutzbar: {error:#}"));
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn log_t3_problem(&self, message: &str) {
+        if let Ok(mut spoken) = self.error_memo.lock() {
+            log_once(&mut spoken, "t3-usage", message);
+        }
+    }
+
+    fn measured_by_t3(&self, profile: &Profile) -> Result<Option<Usage>> {
         if !self.paths.store.join(limit::TOKEN_FILE).exists() {
             return Ok(None);
         }
@@ -56,7 +76,9 @@ impl App {
             return Ok(None);
         };
         if now.saturating_sub(measurement.checked_at) > ASK_T3_AFTER_SECONDS {
-            self.ask_t3_to_measure(now)?;
+            if let Err(error) = self.ask_t3_to_measure(now) {
+                self.log_t3_problem(&format!("T3 misst gerade nicht neu: {error:#}"));
+            }
             if let Some(newer) = measurement_for(profile, &self.t3_accounts(), unix_timestamp()?) {
                 measurement = newer;
             }
@@ -75,13 +97,7 @@ impl App {
         let accounts = match client.connect().and_then(|mut rpc| rpc.claude_accounts()) {
             Ok(accounts) => accounts,
             Err(error) => {
-                if let Ok(mut spoken) = self.error_memo.lock() {
-                    log_once(
-                        &mut spoken,
-                        "t3-usage",
-                        &format!("Auslastung aus T3 nicht lesbar: {error:#}"),
-                    );
-                }
+                self.log_t3_problem(&format!("Auslastung aus T3 nicht lesbar: {error:#}"));
                 Vec::new()
             }
         };
@@ -154,7 +170,7 @@ impl App {
         }
         Ok(gate
             .cached
-            .filter(|cached| now.saturating_sub(cached.fetched_at) <= USAGE_CACHE_MAX_AGE_SECONDS)
+            .filter(|cached| now.saturating_sub(cached.fetched_at) <= PACING_CACHE_MAX_AGE_SECONDS)
             .map(|cached| cached.usage.settled(Utc::now())))
     }
 
