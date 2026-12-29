@@ -2745,8 +2745,9 @@ impl App {
         gate.until = now.saturating_add(USAGE_REFRESH_ACTIVE_SECONDS);
         atomic_write(&path, &serde_json::to_vec(&gate)?, 0o600)?;
         let subscription = gate.subscription.as_ref().map(|check| &check.value);
-        let result = usage::fetch(&token)
-            .and_then(|usage| usage::without_five_hour_only_for_unknown_plans(usage, subscription));
+        let result = usage::fetch(&token).and_then(|usage| {
+            usage::without_five_hour_only_for_active_paid_plans(usage, subscription)
+        });
         let finished = unix_timestamp()?;
         if let Some(limited) = result
             .as_ref()

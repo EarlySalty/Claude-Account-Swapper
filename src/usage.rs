@@ -802,7 +802,7 @@ pub fn parse(body: &str) -> Result<Usage> {
     }
 }
 
-pub fn without_five_hour_only_for_unknown_plans(
+pub fn without_five_hour_only_for_active_paid_plans(
     usage: Usage,
     subscription: Option<&Subscription>,
 ) -> Result<Usage> {
@@ -813,9 +813,10 @@ pub fn without_five_hour_only_for_unknown_plans(
         .filter(|subscription| subscription.active)
         .and_then(|subscription| subscription.plan.as_deref());
     match plan {
-        Some(plan) if !matches!(plan, "free" | "max" | "pro" | "team" | "enterprise") => Ok(usage),
+        Some(plan) if plan != "free" => Ok(usage),
         _ => bail!(
-            "Auslastungs-API meldet kein Fünf-Stunden-Fenster, obwohl das Abo ({}) eines hat",
+            "Auslastungs-API meldet kein Fünf-Stunden-Fenster, und ein aktives bezahltes Abo ist \
+             nicht bestätigt ({})",
             plan.unwrap_or("ungeprüft")
         ),
     }
@@ -1493,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_five_hour_window_is_accepted_only_for_a_verified_unknown_plan() {
+    fn missing_five_hour_window_is_accepted_only_for_a_verified_paid_plan() {
         let unlimited = Usage {
             five_hour: Bucket::unlimited(),
             seven_day: Bucket::new(10.0, None),
@@ -1503,40 +1504,43 @@ mod tests {
             plan: plan.map(str::to_owned),
             reason: None,
         };
-        assert!(
-            without_five_hour_only_for_unknown_plans(
-                unlimited,
-                Some(&subscription(true, Some("ultra")))
-            )
-            .is_ok()
-        );
-        for plan in ["max", "pro", "team", "enterprise", "free"] {
+        for plan in ["ultra", "max", "pro", "team", "enterprise"] {
             assert!(
-                without_five_hour_only_for_unknown_plans(
+                without_five_hour_only_for_active_paid_plans(
                     unlimited,
                     Some(&subscription(true, Some(plan)))
                 )
-                .is_err(),
+                .is_ok(),
                 "{plan}"
             );
         }
-        assert!(without_five_hour_only_for_unknown_plans(unlimited, None).is_err());
         assert!(
-            without_five_hour_only_for_unknown_plans(
+            without_five_hour_only_for_active_paid_plans(
                 unlimited,
-                Some(&subscription(false, Some("ultra")))
+                Some(&subscription(true, Some("free")))
+            )
+            .is_err()
+        );
+        assert!(without_five_hour_only_for_active_paid_plans(unlimited, None).is_err());
+        assert!(
+            without_five_hour_only_for_active_paid_plans(
+                unlimited,
+                Some(&subscription(false, Some("max")))
             )
             .is_err()
         );
         assert!(
-            without_five_hour_only_for_unknown_plans(unlimited, Some(&subscription(true, None)))
-                .is_err()
+            without_five_hour_only_for_active_paid_plans(
+                unlimited,
+                Some(&subscription(true, None))
+            )
+            .is_err()
         );
         let windowed = Usage {
             five_hour: Bucket::new(50.0, None),
             seven_day: Bucket::new(10.0, None),
         };
-        assert!(without_five_hour_only_for_unknown_plans(windowed, None).is_ok());
+        assert!(without_five_hour_only_for_active_paid_plans(windowed, None).is_ok());
     }
 
     #[test]

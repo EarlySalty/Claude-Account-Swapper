@@ -13,7 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -26,16 +26,20 @@ const STATE_FILE: &str = "t3-failover.json";
 const LOCK_FILE: &str = ".t3-failover.lock";
 const TICK_LOCK_FILE: &str = ".t3-failover-tick.lock";
 const SPOKEN_KEY: &str = "t3-failover";
+const WAITING_KEY: &str = "t3-failover-waiting:";
 const MIN_PASS_SPACING_SECONDS: u64 = 20;
 const MAX_ATTEMPTS: u32 = 3;
 const TRIED_MEMORY_SECONDS: u64 = 6 * 60 * 60;
 const KEEP_ENTRY_SECONDS: u64 = 24 * 60 * 60;
+const UNCONFIRMED_AFTER_SECONDS: u64 = 60;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FailoverState {
     pub last_pass: u64,
     pub threads: BTreeMap<String, Entry>,
+    /// Threads, die gerade am Limit stehen und nicht weiterlaufen, mit dem Grund.
+    pub waiting: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -48,6 +52,62 @@ pub struct Entry {
     pub last_at: u64,
     /// Instanzen, auf denen dieser Thread schon am Limit gescheitert ist, mit dem Zeitpunkt.
     pub tried: BTreeMap<String, u64>,
+    /// Reset des Limits, an dem der Thread auf der Instanz gescheitert ist.
+    pub tried_until: BTreeMap<String, u64>,
+}
+
+impl Entry {
+    fn remember_failure(&mut self, thread: &LimitedThread, now: u64) {
+        self.tried.insert(thread.instance_id.clone(), now);
+        match thread
+            .reset_at
+            .and_then(|reset| u64::try_from(reset.timestamp()).ok())
+        {
+            Some(reset) => {
+                self.tried_until.insert(thread.instance_id.clone(), reset);
+            }
+            None => {
+                self.tried_until.remove(&thread.instance_id);
+            }
+        }
+    }
+
+    /// Gibt Instanzen wieder frei, deren Limit seit dem Scheitern zurueckgesetzt wurde. Es
+    /// zaehlt nur eine Messung nach dem Reset; frei gemeldet zu sein genuegt nicht, denn der
+    /// Thread ist trotz einer solchen Meldung dort gescheitert.
+    fn release_after_reset(&mut self, accounts: &[ClaudeAccount], now: u64) {
+        let measured_after = |instance: &str, reset: u64| {
+            accounts
+                .iter()
+                .find(|account| account.instance_id == instance)
+                .and_then(|account| account.checked_at)
+                .and_then(|checked| u64::try_from(checked.timestamp()).ok())
+                .is_some_and(|checked| checked > reset)
+        };
+        let released: Vec<String> = self
+            .tried_until
+            .iter()
+            .filter(|(instance, reset)| now > **reset && measured_after(instance, **reset))
+            .map(|(instance, _)| instance.clone())
+            .collect();
+        for instance in released {
+            self.tried.remove(&instance);
+            self.tried_until.remove(&instance);
+        }
+    }
+}
+
+/// Warum fuer einen Thread am Limit jetzt kein Versuch gemacht wird.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hold {
+    Spacing,
+    Sent { at: u64 },
+    Exhausted,
+}
+
+enum Outcome {
+    Settled,
+    Waiting(String),
 }
 
 pub fn failover_message() -> String {
@@ -119,6 +179,35 @@ pub fn choose(
         .map(|account| account.instance_id.clone())
 }
 
+/// Kurz nach dem Scheitern zaehlt jeder Thread. Danach nur noch ein eigenstaendiger, solange
+/// sein Limit nicht zurueckgesetzt ist: um den Reset kuemmert sich T3 selbst, und einen
+/// Unterthread hat der Elternthread dann laengst ersetzt.
+fn eligible(thread: &LimitedThread, limit: &LimitCompact, now: DateTime<Utc>) -> bool {
+    within_window(thread, limit, now)
+        || (thread.top_level && thread.reset_at.is_some_and(|reset| reset > now))
+}
+
+fn waiting_text(thread: &LimitedThread, reason: &str) -> String {
+    let reset = thread.reset_at.map_or_else(
+        || "unbekannt".to_owned(),
+        |reset| {
+            reset
+                .with_timezone(&Local)
+                .format("%d.%m.%Y %H:%M")
+                .to_string()
+        },
+    );
+    let scope = if thread.top_level {
+        ""
+    } else {
+        ", Unterthread: nur kurz nach dem Scheitern"
+    };
+    format!(
+        "wartet auf {} ({}): {reason}; eigener Reset {reset}{scope}",
+        thread.instance_id, thread.model
+    )
+}
+
 fn within_window(thread: &LimitedThread, limit: &LimitCompact, now: DateTime<Utc>) -> bool {
     let window =
         i64::try_from(limit.failover_window_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
@@ -137,29 +226,63 @@ fn in_scope(sessions: &[String], limit: &LimitCompact) -> bool {
             .any(|session| limit.scope_sessions.contains(session))
 }
 
-/// Der Zustand fuer den naechsten Versuch, oder `None`, wenn jetzt nichts zu tun ist.
+/// Der Zustand fuer den naechsten Versuch, oder der Grund, warum jetzt keiner gemacht wird.
 ///
 /// Der Zaehler gehoert dem Thread, nicht dem Lauf: scheitert der fortgesetzte Lauf wieder, kommt
-/// eine neue Run-ID, aber `attempts` und `tried` bleiben erhalten. Beides verfaellt erst nach
-/// `TRIED_MEMORY_SECONDS` ohne Versuch.
-fn next_attempt(saved: Option<&Entry>, thread: &LimitedThread, now: u64) -> Option<Entry> {
+/// eine neue Run-ID, aber `attempts` und `tried` bleiben erhalten. Der Zaehler verfaellt nach
+/// `TRIED_MEMORY_SECONDS` ohne Versuch, eine Instanz in `tried` spaetestens dann, frueher nach
+/// dem Reset ihres Limits.
+fn next_attempt(
+    saved: Option<&Entry>,
+    thread: &LimitedThread,
+    accounts: &[ClaudeAccount],
+    now: u64,
+) -> Result<Entry, Hold> {
     let mut entry = saved.cloned().unwrap_or_default();
     if now.saturating_sub(entry.last_at) >= TRIED_MEMORY_SECONDS {
         entry.attempts = 0;
     }
+    entry.release_after_reset(accounts, now);
     entry
         .tried
         .retain(|_, at| now.saturating_sub(*at) < TRIED_MEMORY_SECONDS);
+    let tried = &entry.tried;
+    entry
+        .tried_until
+        .retain(|instance, _| tried.contains_key(instance));
     if entry.run_id == thread.run_id {
-        if entry.done || now.saturating_sub(entry.last_at) < MIN_PASS_SPACING_SECONDS {
-            return None;
+        if entry.done {
+            return Err(Hold::Sent { at: entry.last_at });
+        }
+        if now.saturating_sub(entry.last_at) < MIN_PASS_SPACING_SECONDS {
+            return Err(Hold::Spacing);
         }
     } else {
         entry.run_id = thread.run_id.clone();
         entry.message_id = uuid::Uuid::new_v4().to_string();
         entry.done = false;
     }
-    (entry.attempts < MAX_ATTEMPTS).then_some(entry)
+    if entry.attempts < MAX_ATTEMPTS {
+        Ok(entry)
+    } else {
+        Err(Hold::Exhausted)
+    }
+}
+
+fn held(hold: Hold, thread: &LimitedThread, now: u64) -> Outcome {
+    match hold {
+        Hold::Exhausted => Outcome::Waiting(waiting_text(
+            thread,
+            &format!("{MAX_ATTEMPTS} Versuche in sechs Stunden verbraucht"),
+        )),
+        Hold::Sent { at } if now.saturating_sub(at) >= UNCONFIRMED_AFTER_SECONDS => {
+            Outcome::Waiting(waiting_text(
+                thread,
+                "Fortsetzung angenommen, aber T3 hat keinen neuen Lauf begonnen",
+            ))
+        }
+        Hold::Sent { .. } | Hold::Spacing => Outcome::Settled,
+    }
 }
 
 impl App {
@@ -227,7 +350,7 @@ impl App {
         let threads: Vec<LimitedThread> = client
             .limited_threads()?
             .into_iter()
-            .filter(|thread| within_window(thread, &limit, clock))
+            .filter(|thread| eligible(thread, &limit, clock))
             .collect();
         self.update_failover(|state| {
             state.threads.retain(|id, entry| {
@@ -236,16 +359,20 @@ impl App {
             });
         })?;
         if threads.is_empty() {
-            return Ok(());
+            return self.report_waiting(BTreeMap::new(), spoken);
         }
         let mut rpc = client.connect()?;
         let accounts = rpc.claude_accounts()?;
         let mut taken: HashSet<String> = HashSet::new();
+        let mut waiting = BTreeMap::new();
         for thread in &threads {
             let key = format!("{SPOKEN_KEY}:{}", thread.id);
             match self.failover_thread(&mut rpc, thread, &accounts, &limit, &mut taken, now) {
-                Ok(()) => {
+                Ok(outcome) => {
                     spoken.remove(&key);
+                    if let Outcome::Waiting(reason) = outcome {
+                        waiting.insert(thread.id.clone(), reason);
+                    }
                 }
                 Err(error) => log_once(
                     spoken,
@@ -256,6 +383,32 @@ impl App {
                     ),
                 ),
             }
+        }
+        self.report_waiting(waiting, spoken)
+    }
+
+    fn report_waiting(
+        &self,
+        waiting: BTreeMap<String, String>,
+        spoken: &mut HashMap<String, String>,
+    ) -> Result<()> {
+        spoken.retain(|key, _| {
+            key.strip_prefix(WAITING_KEY)
+                .is_none_or(|id| waiting.contains_key(id))
+        });
+        for (id, reason) in &waiting {
+            log_once(
+                spoken,
+                &format!("{WAITING_KEY}{id}"),
+                &format!("T3-Failover: Thread {id} {reason}"),
+            );
+        }
+        self.update_failover(|state| state.waiting = waiting)
+    }
+
+    pub(crate) fn print_waiting_failovers(&self) -> Result<()> {
+        for (id, reason) in self.load_failover()?.waiting {
+            println!("  Thread {id} {reason}");
         }
         Ok(())
     }
@@ -268,19 +421,29 @@ impl App {
         limit: &LimitCompact,
         taken: &mut HashSet<String>,
         now: u64,
-    ) -> Result<()> {
-        let state = self.load_failover()?;
-        let Some(mut entry) = next_attempt(state.threads.get(&thread.id), thread, now) else {
-            return Ok(());
-        };
+    ) -> Result<Outcome> {
+        if !accounts
+            .iter()
+            .any(|account| account.instance_id == thread.instance_id)
+        {
+            return Ok(Outcome::Settled);
+        }
         if !limit.scope_sessions.is_empty() {
             let detail = rpc.thread_detail(&thread.id)?;
             if !in_scope(&detail.native_session_ids, limit) {
-                return Ok(());
+                return Ok(Outcome::Settled);
             }
         }
+        let state = self.load_failover()?;
+        let mut entry = match next_attempt(state.threads.get(&thread.id), thread, accounts, now) {
+            Ok(entry) => entry,
+            Err(hold) => return Ok(held(hold, thread, now)),
+        };
         let Some(target) = choose(thread, accounts, &entry.tried, limit.threshold, taken) else {
-            return Ok(());
+            return Ok(Outcome::Waiting(waiting_text(
+                thread,
+                "kein anderer Claude-Account mit freiem Kontingent",
+            )));
         };
         let identity = accounts
             .iter()
@@ -305,7 +468,7 @@ impl App {
             return Err(error);
         }
         entry.done = true;
-        entry.tried.insert(thread.instance_id.clone(), now);
+        entry.remember_failure(thread, now);
         let done = entry.clone();
         self.update_failover(|state| {
             state.threads.insert(thread.id.clone(), done);
@@ -322,7 +485,7 @@ impl App {
             "T3-Failover: Thread {} {how} und laeuft nach dem Limit sofort weiter",
             thread.id
         ));
-        Ok(())
+        Ok(Outcome::Settled)
     }
 }
 
@@ -359,6 +522,9 @@ mod tests {
             model: "claude-opus-5-6".to_owned(),
             options: None,
             run_id: "run-1".to_owned(),
+            run_failed: true,
+            reset_at: None,
+            top_level: true,
             completed_at: DateTime::parse_from_rfc3339("2026-12-28T09:59:00Z")
                 .ok()
                 .map(|time| time.with_timezone(&Utc)),
@@ -573,7 +739,7 @@ mod tests {
         for round in 0..10_u64 {
             let run = failed_again(&format!("run-{round}"));
             let now = 1_000 + round * 100;
-            let Some(mut entry) = next_attempt(saved.as_ref(), &run, now) else {
+            let Ok(mut entry) = next_attempt(saved.as_ref(), &run, &[], now) else {
                 continue;
             };
             entry.attempts += 1;
@@ -586,9 +752,12 @@ mod tests {
         assert_eq!(sent, MAX_ATTEMPTS);
         let held = saved.unwrap_or_default();
         assert_eq!(held.attempts, MAX_ATTEMPTS);
-        assert!(next_attempt(Some(&held), &failed_again("run-new"), 2_000).is_none());
+        assert_eq!(
+            next_attempt(Some(&held), &failed_again("run-new"), &[], 2_000),
+            Err(Hold::Exhausted)
+        );
         let later = held.last_at + TRIED_MEMORY_SECONDS;
-        let Some(fresh) = next_attempt(Some(&held), &failed_again("run-later"), later) else {
+        let Ok(fresh) = next_attempt(Some(&held), &failed_again("run-later"), &[], later) else {
             panic!("limit must lapse after the memory time");
         };
         assert_eq!(fresh.attempts, 0);
@@ -605,8 +774,11 @@ mod tests {
             ..Entry::default()
         };
         entry.tried.insert("a".to_owned(), 1_000);
-        assert!(next_attempt(Some(&entry), &failed_again("run-1"), 2_000).is_none());
-        let Some(next) = next_attempt(Some(&entry), &failed_again("run-2"), 2_000) else {
+        assert_eq!(
+            next_attempt(Some(&entry), &failed_again("run-1"), &[], 2_000),
+            Err(Hold::Sent { at: 1_000 })
+        );
+        let Ok(next) = next_attempt(Some(&entry), &failed_again("run-2"), &[], 2_000) else {
             panic!("a new run needs a new attempt");
         };
         assert_eq!(next.attempts, 1);
@@ -615,8 +787,118 @@ mod tests {
         assert_eq!(next.run_id, "run-2");
         assert_ne!(next.message_id, entry.message_id);
         entry.done = false;
-        assert!(next_attempt(Some(&entry), &failed_again("run-1"), 1_005).is_none());
-        assert!(next_attempt(Some(&entry), &failed_again("run-1"), 1_030).is_some());
+        assert_eq!(
+            next_attempt(Some(&entry), &failed_again("run-1"), &[], 1_005),
+            Err(Hold::Spacing)
+        );
+        assert!(next_attempt(Some(&entry), &failed_again("run-1"), &[], 1_030).is_ok());
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .map(|time| time.with_timezone(&Utc))
+            .unwrap_or_default()
+    }
+
+    fn seconds(text: &str) -> u64 {
+        u64::try_from(at(text).timestamp()).unwrap_or_default()
+    }
+
+    fn measured(id: &str, used: f64, checked: &str) -> ClaudeAccount {
+        let mut account = account(id, &format!("{id}@x|w"), Some(used));
+        account.checked_at = Some(at(checked));
+        account
+    }
+
+    fn limited(instance: &str, run: &str, failed: &str, reset: &str) -> LimitedThread {
+        let mut limited = thread(instance);
+        limited.run_id = run.to_owned();
+        limited.completed_at = Some(at(failed));
+        limited.reset_at = Some(at(reset));
+        limited
+    }
+
+    #[test]
+    fn a_thread_returns_to_its_first_account_once_that_limit_was_reset() {
+        let limit = LimitCompact::default();
+        let first = limited(
+            "main",
+            "run-1",
+            "2026-12-29T14:36:00Z",
+            "2026-12-29T20:00:00Z",
+        );
+        let mut entry = Entry {
+            run_id: "run-1".to_owned(),
+            done: true,
+            attempts: 1,
+            last_at: seconds("2026-12-29T14:36:30Z"),
+            ..Entry::default()
+        };
+        entry.remember_failure(&first, entry.last_at);
+        let second = limited(
+            "second",
+            "run-2",
+            "2026-12-29T18:20:00Z",
+            "2027-01-03T03:00:00Z",
+        );
+        let target = |now: &str, main: ClaudeAccount| {
+            let accounts = [main, measured("second", 100.0, now)];
+            assert!(eligible(&second, &limit, at(now)), "{now}");
+            let next = next_attempt(Some(&entry), &second, &accounts, seconds(now));
+            let Ok(next) = next else {
+                panic!("attempt must be possible: {next:?}");
+            };
+            choose(&second, &accounts, &next.tried, 97.0, &HashSet::new())
+        };
+        let before = measured("main", 1.0, "2026-12-29T19:59:00Z");
+        assert_eq!(target("2026-12-29T19:59:30Z", before.clone()), None);
+        assert_eq!(target("2026-12-29T20:05:00Z", before), None);
+        let after = measured("main", 0.0, "2026-12-29T20:10:00Z");
+        assert_eq!(
+            target("2026-12-29T20:10:30Z", after).as_deref(),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn only_an_own_thread_with_a_running_limit_waits_beyond_the_window() {
+        let limit = LimitCompact::default();
+        let now = at("2026-12-29T21:00:00Z");
+        let waiting = limited("a", "run", "2026-12-29T15:00:00Z", "2027-01-03T03:00:00Z");
+        assert!(eligible(&waiting, &limit, now));
+        let mut child = waiting.clone();
+        child.top_level = false;
+        assert!(!eligible(&child, &limit, now));
+        assert!(eligible(&child, &limit, at("2026-12-29T15:10:00Z")));
+        let ancient = limited("a", "run", "2026-11-02T10:00:00Z", "2026-11-02T14:00:00Z");
+        assert!(!eligible(&ancient, &limit, now));
+        let mut unknown = waiting;
+        unknown.reset_at = None;
+        assert!(!eligible(&unknown, &limit, now));
+    }
+
+    #[test]
+    fn a_stalled_thread_names_its_reason() {
+        let stuck = limited("a", "run", "2026-12-29T15:00:00Z", "2027-01-03T03:00:00Z");
+        let says = |hold: Hold, now: u64| match held(hold, &stuck, now) {
+            Outcome::Waiting(reason) => Some(reason),
+            Outcome::Settled => None,
+        };
+        assert!(says(Hold::Exhausted, 0).is_some_and(|text| text.contains("Versuche")));
+        assert_eq!(says(Hold::Spacing, 0), None);
+        assert_eq!(says(Hold::Sent { at: 100 }, 120), None);
+        assert!(says(Hold::Sent { at: 100 }, 200).is_some_and(|text| text.contains("keinen")));
+    }
+
+    #[test]
+    fn a_state_file_without_the_new_fields_still_loads() {
+        let old = r#"{"last_pass":5,"threads":{"t":{"run_id":"r","message_id":"m","done":true,
+            "attempts":1,"last_at":5,"tried":{"claudeAgent":5}}}}"#;
+        let state: FailoverState = serde_json::from_str(old).unwrap_or_default();
+        assert_eq!(state.last_pass, 5);
+        assert!(state.threads["t"].tried.contains_key("claudeAgent"));
+        assert!(state.threads["t"].tried_until.is_empty());
+        assert!(state.waiting.is_empty());
     }
 
     #[test]

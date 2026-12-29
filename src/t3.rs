@@ -62,7 +62,7 @@ pub struct ThreadDetail {
     pub message_ids: Vec<String>,
 }
 
-/// Ein Thread, dessen letzter Lauf am Nutzungslimit seines Accounts gescheitert ist.
+/// Ein Thread, den T3 wegen des Nutzungslimits seines Accounts angehalten hat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LimitedThread {
     pub id: String,
@@ -70,7 +70,10 @@ pub struct LimitedThread {
     pub model: String,
     pub options: Option<Value>,
     pub run_id: String,
+    pub run_failed: bool,
     pub completed_at: Option<DateTime<Utc>>,
+    pub reset_at: Option<DateTime<Utc>>,
+    pub top_level: bool,
 }
 
 /// Ein Claude-Account, wie T3 ihn je Provider-Instanz veroeffentlicht.
@@ -188,8 +191,7 @@ impl Client {
         parse_shell(&self.shell()?)
     }
 
-    /// Threads, deren letzter Lauf am Nutzungslimit gescheitert ist und die noch niemand
-    /// angefasst hat.
+    /// Threads, die am Nutzungslimit stehen und die noch niemand angefasst hat.
     pub fn limited_threads(&self) -> Result<Vec<LimitedThread>> {
         parse_limited(&self.shell()?)
     }
@@ -484,9 +486,11 @@ impl Rpc {
             "messageId": message_id,
             "text": text,
             "attachments": [],
-            "manualContinuationOfRunId": thread.run_id,
             "dispatchMode": { "type": "start_immediately" },
         });
+        if thread.run_failed {
+            command["manualContinuationOfRunId"] = json!(thread.run_id);
+        }
         if target_instance != thread.instance_id {
             let mut selection = json!({
                 "instanceId": target_instance,
@@ -581,6 +585,17 @@ pub fn parse_shell(value: &Value) -> Result<Vec<ThreadSummary>> {
         .collect()
 }
 
+/// T3 parkt einen Thread bis zum Reset (`snoozedUntil` gleich `limitRecovery.resetAt`). Endet
+/// danach noch ein Hintergrundbefehl, haengt T3 dafuer einen kurzen Lauf an, der als `completed`
+/// gilt und das Scheitern in `status` verdeckt. Aufgeweckte Threads behalten ihr altes
+/// `limitRecovery`, aber nicht `snoozedUntil`.
+fn parked_until(thread: &Value) -> Option<DateTime<Utc>> {
+    let recovery = thread.get("limitRecovery")?;
+    let resumes = recovery.get("autoResume").and_then(Value::as_bool) == Some(true);
+    let reset = timestamp(recovery, "resetAt")?;
+    (resumes && timestamp(thread, "snoozedUntil") == Some(reset)).then_some(reset)
+}
+
 pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
     let threads = value
         .get("threads")
@@ -590,8 +605,11 @@ pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
         |thread: &Value, field: &str| thread.get(field).and_then(Value::as_str).map(str::to_owned);
     let mut limited = Vec::new();
     for thread in threads {
-        let failed = thread.get("status").and_then(Value::as_str) == Some("failed")
+        let status = thread.get("status").and_then(Value::as_str);
+        let failed = status == Some("failed")
             && thread.get("lastErrorClass").and_then(Value::as_str) == Some("usage_limit");
+        let parked = parked_until(thread);
+        let hidden = status == Some("completed") && parked.is_some();
         let untouched = thread.get("archivedAt").is_none_or(Value::is_null)
             && thread.get("deletedAt").is_none_or(Value::is_null)
             && thread.get("activeRunId").is_none_or(Value::is_null)
@@ -599,7 +617,7 @@ pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
                 .get("pendingRuntimeRequest")
                 .is_none_or(Value::is_null)
             && !is_settled(thread);
-        if !failed || !untouched {
+        if !(failed || hidden) || !untouched {
             continue;
         }
         let (Some(id), Some(run_id), Some(selection)) = (
@@ -627,7 +645,12 @@ pub fn parse_limited(value: &Value) -> Result<Vec<LimitedThread>> {
             model,
             options: selection.get("options").filter(|o| !o.is_null()).cloned(),
             run_id,
+            run_failed: failed,
             completed_at: timestamp(thread, "latestRunCompletedAt"),
+            reset_at: timestamp(thread, "usageLimitResetAt").or(parked),
+            top_level: thread
+                .pointer("/lineage/relationshipToParent")
+                .is_none_or(Value::is_null),
         });
     }
     Ok(limited)
@@ -1079,7 +1102,53 @@ mod tests {
         assert_eq!(found[0].model, "claude-opus-5-6");
         assert!(found[0].options.is_some());
         assert!(found[0].completed_at.is_some());
+        assert!(found[0].run_failed);
+        assert!(found[0].top_level);
+        assert_eq!(found[0].reset_at, None);
         assert!(parse_limited(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_parked_thread_stays_limited_when_a_background_notice_completed_after_the_failure() {
+        let parked = json!({
+            "id": "parked", "status": "completed", "latestRunId": "run-16",
+            "latestRunCompletedAt": "2026-12-29T18:59:02Z",
+            "snoozedUntil": "2027-01-03T03:00:00.000Z",
+            "limitRecovery": { "runId": "run-13", "autoResume": true, "snooze": true,
+                "resetAt": "2027-01-03T03:00:00.000Z" },
+            "lineage": { "relationshipToParent": null },
+            "modelSelection": { "instanceId": "second", "model": "claude-opus-5-6" }
+        });
+        let with = |id: &str, field: &str, value: Value| {
+            let mut thread = parked.clone();
+            thread["id"] = json!(id);
+            thread[field] = value;
+            thread
+        };
+        let mut manual = with("no-auto-resume", "status", json!("completed"));
+        manual["limitRecovery"]["autoResume"] = json!(false);
+        let mut child = with("child", "status", json!("failed"));
+        child["lastErrorClass"] = json!("usage_limit");
+        child["usageLimitResetAt"] = json!("2027-01-03T03:00:00.000Z");
+        child["lineage"]["relationshipToParent"] = json!("subagent");
+        let value = json!({ "threads": [
+            parked.clone(),
+            with("woken", "snoozedUntil", Value::Null),
+            with("snoozed-by-hand", "snoozedUntil", json!("2026-12-30T08:00:00.000Z")),
+            with("stopped", "status", json!("interrupted")),
+            manual,
+            child,
+        ]});
+        let Ok(found) = parse_limited(&value) else {
+            panic!("shell must parse");
+        };
+        let ids: Vec<&str> = found.iter().map(|thread| thread.id.as_str()).collect();
+        assert_eq!(ids, ["parked", "child"]);
+        assert!(!found[0].run_failed);
+        assert!(found[0].top_level);
+        assert!(found[1].run_failed);
+        assert!(!found[1].top_level);
+        assert!(found.iter().all(|thread| thread.reset_at.is_some()));
     }
 
     #[test]

@@ -2050,9 +2050,10 @@ impl App {
         if limit.failover {
             println!(
                 "T3-Failover: an (am Limit gescheiterte Threads auf eine andere Claude-Instanz, \
-                 bis {} min nach dem Scheitern)",
+                 bis {} min nach dem Scheitern, eigenstaendige Threads bis zu ihrem Reset)",
                 limit.failover_window_minutes
             );
+            self.print_waiting_failovers()?;
         } else {
             println!("T3-Failover: aus");
         }

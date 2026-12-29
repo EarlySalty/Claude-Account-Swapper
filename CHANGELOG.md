@@ -1,5 +1,11 @@
 # Changelog
 
+## #16: Am Limit wartende Threads laufen weiter, sobald irgendein Account frei wird
+
+Waren alle Accounts gleichzeitig leer, gab der Failover einen Thread nach 30 Minuten still auf. Wurde danach ein Account wieder frei, blieb der Thread trotzdem bis zum Reset seines eigenen Accounts stehen, im schlimmsten Fall Tage. Eigenständige Threads werden jetzt bis zu ihrem eigenen Reset weiter beobachtet, und ein Account, dessen Limit zurückgesetzt wurde, kommt sofort wieder in Frage, auch wenn der Thread dort schon einmal gescheitert ist. Auch Threads, bei denen nach dem Limit noch ein Hintergrundbefehl endete, werden erkannt. Wer wartet, steht mit Grund im Journal und in `claude-account limit-compact`.
+
+Außerdem wird die Auslastung von Pro-, Max-, Team- und Enterprise-Abos wieder gelesen, wenn die Schnittstelle kein Fünf-Stunden-Fenster mehr meldet. Bisher galt das als Messfehler, wodurch Limit-Pause, Prognose und Aufgaben ohne Zahlen dastanden.
+
 ## #15: Niedrige Schwellen setzen die Einstellungen nicht mehr zurück
 
 Wer die Schwelle auf 10 % oder weniger gestellt hatte, ohne eine eigene Reserve zu nennen, bekam stillschweigend die Standardeinstellungen: Auto-Wechsel und Fenster-Ping aus, Schwelle 98 %. Dasselbe passierte bei einer Limit-Pause unter 80 %. Beides gilt jetzt so, wie es eingestellt ist. Lässt sich die Einstellungsdatei nicht lesen, wird sie außerdem nicht mehr mit Standardwerten überschrieben, sondern die Änderung mit einer Meldung abgelehnt.
