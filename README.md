@@ -164,7 +164,7 @@ Manuell: `claude-account keepalive`. Abschalten: `watch --no-keepalive`. Ein ber
 
 ### Bei vollem Limit selbst wechseln
 
-Kennt T3 denselben Login samt Organisation, nimmt der Switcher die von T3 gemessenen Zahlen (hoechstens zehn Minuten alt) und fragt die Auslastungs-API nur sonst. Fehlen die Zahlen eines Accounts laenger als 30 Minuten, melden das `claude-account limit-compact`, das Webpanel und einmal das Journal.
+Kennt T3 denselben Login samt Organisation, nimmt der Switcher die von T3 gemessenen Zahlen (hoechstens zehn Minuten alt) und fragt die Auslastungs-API nur sonst. Der gespeicherte Login wird davor wie bisher geprueft und bei ruhenden Accounts erneuert. Hat ein Account keine Messung aus den letzten 30 Minuten, melden das `claude-account limit-compact`, das Webpanel und einmal das Journal.
 
 Anthropic meldet die Auslastung zum Login, nicht zum Geraet. Damit laesst sich auch die Auslastung eines Accounts lesen, der gerade nicht aktiv ist — und genau das macht einen Wechsel moeglich, bevor die Arbeit steht. Die Abfrage verbraucht selbst kein Kontingent.
 

@@ -363,6 +363,7 @@ pub struct App {
     live_account_memo: Arc<Mutex<Option<LiveAccountMemo>>>,
     error_memo: Arc<Mutex<HashMap<String, String>>>,
     t3_memo: Arc<Mutex<Option<T3Memo>>>,
+    t3_spoken: Arc<Mutex<HashMap<String, String>>>,
 }
 
 struct LiveAccountMemo {
@@ -404,6 +405,7 @@ impl App {
             live_account_memo: Arc::new(Mutex::new(None)),
             error_memo: Arc::new(Mutex::new(HashMap::new())),
             t3_memo: Arc::new(Mutex::new(None)),
+            t3_spoken: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -887,7 +889,7 @@ impl App {
                     })
                 });
                 let usage_error = usage.is_none().then(|| {
-                    if inactive { SubscriptionInactive.to_string() } else { t3_usage::no_figures_message(&profile.name) }
+                    if inactive { SubscriptionInactive.to_string() } else { self.no_figures_message(&profile.name) }
                 });
 
                 serde_json::json!({
@@ -2433,6 +2435,9 @@ impl App {
                     budget.until = finished
                         .saturating_add(usage_retry_delay(budget.failures, limited.retry_after));
                     check.retry_at = check.retry_at.max(budget.until);
+                } else {
+                    budget.failures = 0;
+                    budget.until = 0;
                 }
             }
         }
@@ -2679,43 +2684,24 @@ impl App {
     /// sein Snapshot kann aelter sein, und ein abgelaufener Token aus dem Snapshot wuerde eine
     /// Auffrischung ausloesen, die den laufenden Login unter offenen Sessions wegrotiert.
     fn profile_usage(&self, profile: &Profile, allow_renew: bool) -> Result<Usage> {
-        if let Some(usage) = self.usage_from_t3(profile)? {
-            return Ok(usage);
-        }
         let (credentials, is_live) = self.usage_credentials(profile)?;
-        let credentials = if needs_refresh(&credentials) {
-            if is_live {
-                bail!(
-                    "Access-Token des aktiven Logins ist abgelaufen; \
-                     Claude Code erneuert ihn beim naechsten Request"
-                );
-            }
-            if !allow_renew {
-                bail!("Access-Token ist abgelaufen");
-            }
-            if recently_failed(profile.login_failed_at, unix_timestamp()?) {
-                bail!(
-                    "gespeicherter Login ist verbraucht - `claude-account login {}`",
-                    profile.name
-                );
-            }
-            match self.renew_snapshot(profile, Locking::Acquire)? {
-                RenewResult::Renewed(credentials) | RenewResult::StillValid(credentials) => {
-                    credentials
-                }
-                RenewResult::Expired => bail!(
-                    "gespeicherter Login ist verbraucht - `claude-account login {}`",
-                    profile.name
-                ),
-                RenewResult::RequestFailed(reason) => {
-                    bail!("Login liess sich nicht auffrischen: {reason}")
-                }
-            }
+        let credentials = if needs_refresh(&credentials) && !is_live {
+            self.renewed_for_usage(profile, allow_renew)?
         } else {
             credentials
         };
-
-        let token = read_access_token(&credentials)?;
+        let token = if is_live && needs_refresh(&credentials) {
+            None
+        } else {
+            Some(read_access_token(&credentials)?)
+        };
+        if let Some(usage) = self.usage_from_t3(profile, token.as_deref())? {
+            return Ok(usage);
+        }
+        let token = token.context(
+            "Access-Token des aktiven Logins ist abgelaufen; \
+             Claude Code erneuert ihn beim naechsten Request",
+        )?;
         let _gate_lock = self.lock_file("usage-gate")?;
         let now = unix_timestamp()?;
         let path = self.gate_path(profile)?;
@@ -2820,6 +2806,30 @@ impl App {
             }
         }
         result
+    }
+
+    fn renewed_for_usage(&self, profile: &Profile, allow_renew: bool) -> Result<Vec<u8>> {
+        if !allow_renew {
+            bail!("Access-Token ist abgelaufen");
+        }
+        if recently_failed(profile.login_failed_at, unix_timestamp()?) {
+            bail!(
+                "gespeicherter Login ist verbraucht - `claude-account login {}`",
+                profile.name
+            );
+        }
+        match self.renew_snapshot(profile, Locking::Acquire)? {
+            RenewResult::Renewed(credentials) | RenewResult::StillValid(credentials) => {
+                Ok(credentials)
+            }
+            RenewResult::Expired => bail!(
+                "gespeicherter Login ist verbraucht - `claude-account login {}`",
+                profile.name
+            ),
+            RenewResult::RequestFailed(reason) => {
+                bail!("Login liess sich nicht auffrischen: {reason}")
+            }
+        }
     }
 
     fn usage_credentials(&self, profile: &Profile) -> Result<(Vec<u8>, bool)> {
@@ -3830,7 +3840,7 @@ impl App {
             log_once(
                 spoken,
                 &format!("{NO_FIGURES_KEY}{name}"),
-                &t3_usage::no_figures_message(name),
+                &self.no_figures_message(name),
             );
         }
         match self.resolve_ping_confirmations() {

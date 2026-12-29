@@ -7,8 +7,7 @@ use crate::t3::ClaudeAccount;
 use crate::usage::{self, Bucket, CachedUsage, Usage};
 use crate::{
     App, PACING_CACHE_MAX_AGE_SECONDS, Profile, SubscriptionInactive, USAGE_CACHE_MAX_AGE_SECONDS,
-    atomic_write, limit, log_once, log_problem, needs_refresh, read_access_token, unix_timestamp,
-    usage_identity,
+    atomic_write, limit, log_once, log_problem, unix_timestamp, usage_identity,
 };
 
 const ACCOUNTS_MEMO: Duration = Duration::from_secs(30);
@@ -51,23 +50,37 @@ fn measurement_for(profile: &Profile, accounts: &[ClaudeAccount], now: u64) -> O
 }
 
 impl App {
-    pub(crate) fn usage_from_t3(&self, profile: &Profile) -> Result<Option<Usage>> {
-        match self.measured_by_t3(profile) {
+    pub(crate) fn usage_from_t3(
+        &self,
+        profile: &Profile,
+        token: Option<&str>,
+    ) -> Result<Option<Usage>> {
+        let key = format!("figures-{}", profile.name);
+        match self.measured_by_t3(profile, token) {
             Err(error) if error.downcast_ref::<SubscriptionInactive>().is_none() => {
-                self.log_t3_problem(&format!("Auslastung aus T3 nicht nutzbar: {error:#}"));
+                self.log_t3_problem(&key, &format!("Auslastung aus T3 nicht nutzbar: {error:#}"));
                 Ok(None)
             }
-            result => result,
+            result => {
+                self.t3_recovered(&key);
+                result
+            }
         }
     }
 
-    fn log_t3_problem(&self, message: &str) {
-        if let Ok(mut spoken) = self.error_memo.lock() {
-            log_once(&mut spoken, "t3-usage", message);
+    fn log_t3_problem(&self, key: &str, message: &str) {
+        if let Ok(mut spoken) = self.t3_spoken.lock() {
+            log_once(&mut spoken, key, message);
         }
     }
 
-    fn measured_by_t3(&self, profile: &Profile) -> Result<Option<Usage>> {
+    fn t3_recovered(&self, key: &str) {
+        if let Ok(mut spoken) = self.t3_spoken.lock() {
+            spoken.remove(key);
+        }
+    }
+
+    fn measured_by_t3(&self, profile: &Profile, token: Option<&str>) -> Result<Option<Usage>> {
         if !self.paths.store.join(limit::TOKEN_FILE).exists() {
             return Ok(None);
         }
@@ -76,14 +89,17 @@ impl App {
             return Ok(None);
         };
         if now.saturating_sub(measurement.checked_at) > ASK_T3_AFTER_SECONDS {
-            if let Err(error) = self.ask_t3_to_measure(now) {
-                self.log_t3_problem(&format!("T3 misst gerade nicht neu: {error:#}"));
+            match self.ask_t3_to_measure(now) {
+                Ok(()) => self.t3_recovered("measure"),
+                Err(error) => {
+                    self.log_t3_problem("measure", &format!("T3 misst gerade nicht neu: {error:#}"))
+                }
             }
             if let Some(newer) = measurement_for(profile, &self.t3_accounts(), unix_timestamp()?) {
                 measurement = newer;
             }
         }
-        self.store_t3_measurement(profile, measurement)
+        self.store_t3_measurement(profile, token, measurement)
     }
 
     fn t3_accounts(&self) -> Vec<ClaudeAccount> {
@@ -95,9 +111,15 @@ impl App {
         }
         let client = self.t3_client(&self.load_config().limit_compact);
         let accounts = match client.connect().and_then(|mut rpc| rpc.claude_accounts()) {
-            Ok(accounts) => accounts,
+            Ok(accounts) => {
+                self.t3_recovered("read");
+                accounts
+            }
             Err(error) => {
-                self.log_t3_problem(&format!("Auslastung aus T3 nicht lesbar: {error:#}"));
+                self.log_t3_problem(
+                    "read",
+                    &format!("Auslastung aus T3 nicht lesbar: {error:#}"),
+                );
                 Vec::new()
             }
         };
@@ -109,8 +131,9 @@ impl App {
 
     fn ask_t3_to_measure(&self, now: u64) -> Result<()> {
         let client = self.t3_client(&self.load_config().limit_compact);
-        let mut spoken = std::collections::HashMap::new();
-        self.refresh_limits(&client, now, &mut spoken)?;
+        if let Ok(mut spoken) = self.t3_spoken.lock() {
+            self.refresh_limits(&client, now, &mut spoken)?;
+        }
         if let Ok(mut memo) = self.t3_memo.lock() {
             *memo = None;
         }
@@ -120,13 +143,9 @@ impl App {
     fn store_t3_measurement(
         &self,
         profile: &Profile,
+        token: Option<&str>,
         measurement: Measurement,
     ) -> Result<Option<Usage>> {
-        let token = self
-            .usage_credentials(profile)
-            .ok()
-            .filter(|(credentials, _)| !needs_refresh(credentials))
-            .and_then(|(credentials, _)| read_access_token(&credentials).ok());
         let _gate_lock = self.lock_file("usage-gate")?;
         let now = unix_timestamp()?;
         let path = self.gate_path(profile)?;
@@ -136,12 +155,15 @@ impl App {
             gate.cached = self.read_cached_usage(&profile.name);
         }
         if let Some(token) = token {
-            self.refresh_subscription(profile, &token, &mut gate, &path, now)?;
+            self.refresh_subscription(profile, token, &mut gate, &path, now)?;
         }
         if gate.subscription.as_ref().is_some_and(|check| {
             check.checked_at <= unix_timestamp().unwrap_or(now) && !check.value.active
         }) {
-            return Err(SubscriptionInactive.into());
+            return match token {
+                Some(_) => Err(SubscriptionInactive.into()),
+                None => Ok(None),
+            };
         }
         let usage = usage::without_five_hour_only_for_active_paid_plans(
             Usage {
@@ -190,20 +212,25 @@ impl App {
             .map(|profile| profile.name)
             .collect())
     }
-}
 
-pub(crate) fn no_figures_message(name: &str) -> String {
-    format!(
-        "Auslastung von {name}: seit über {} min keine Zahlen, weder von T3 noch von der API. \
-         Limit-Pause und Prognose arbeiten ohne sie.",
-        USAGE_CACHE_MAX_AGE_SECONDS / 60
-    )
+    pub(crate) fn no_figures_message(&self, name: &str) -> String {
+        let missing = match self.read_cached_usage(name) {
+            Some(_) => format!(
+                "seit über {} min keine neue Messung",
+                USAGE_CACHE_MAX_AGE_SECONDS / 60
+            ),
+            None => "noch keine Messung".to_owned(),
+        };
+        format!("Auslastung von {name}: {missing}. Limit-Pause und Prognose arbeiten ohne sie.")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Paths;
     use chrono::DateTime;
+    use std::os::unix::fs::PermissionsExt;
 
     fn profile(org: &str) -> Profile {
         serde_json::from_value(serde_json::json!({
@@ -223,6 +250,57 @@ mod tests {
             seven_day: Some(Bucket::new(used, None)),
             scoped: Vec::new(),
         }
+    }
+
+    #[test]
+    fn t3_figures_never_stand_in_for_an_expired_saved_login() {
+        let temp = tempfile::tempdir().expect("temp");
+        let bin = temp.path().join("fake-auth");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s' '{\"loggedIn\":false}'\n").expect("bin");
+        std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o700)).expect("mode");
+        let app = App::with_paths(Paths {
+            credentials: temp.path().join("live"),
+            claude_json: temp.path().join("identity"),
+            store: temp.path().join("store"),
+            claude_bin: bin,
+        });
+        let profile = profile("meine");
+        app.write_profile(&profile).expect("profile");
+        std::fs::write(app.paths.store.join(limit::TOKEN_FILE), "x").expect("bearer");
+        let now = unix_timestamp().expect("time");
+        let measured = ClaudeAccount {
+            five_hour: Some(Bucket::new(5.0, None)),
+            ..account("meine", 10.0, now as i64)
+        };
+        *app.t3_memo.lock().expect("memo") = Some((Instant::now(), vec![measured]));
+        let gate = crate::UsageGate {
+            subscription_retry_at: now + 600,
+            ..Default::default()
+        };
+        let path = app.gate_path(&profile).expect("gate path");
+        atomic_write(&path, &serde_json::to_vec(&gate).expect("json"), 0o600).expect("gate");
+        let snapshot = app.profile_credentials(&profile.name);
+        let login = |expires: u64| {
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"a","refreshToken":"r","expiresAt":{expires}}}}}"#
+            )
+        };
+
+        std::fs::write(&snapshot, login(1)).expect("expired");
+        assert!(app.profile_usage(&profile, false).is_err());
+
+        std::fs::write(&snapshot, login((now + 3600) * 1000)).expect("valid");
+        let usage = app.profile_usage(&profile, false).expect("figures");
+        assert_eq!(usage.seven_day.utilization, 10.0);
+
+        let inactive = serde_json::json!({
+            "subscription": {"value": {"active": false, "plan": null}, "checked_at": now}
+        });
+        atomic_write(&path, inactive.to_string().as_bytes(), 0o600).expect("gate");
+        let unchecked = app
+            .usage_from_t3(&profile, None)
+            .expect("no verdict without a login to check it");
+        assert_eq!(unchecked, None);
     }
 
     #[test]

@@ -413,7 +413,7 @@ impl App {
             Err(error) => log_once(
                 spoken,
                 REFRESH_KEY,
-                &format!("T3-Failover: T3 misst die Kontingente nicht neu: {error:#}"),
+                &format!("T3 misst die Kontingente nicht neu: {error:#}"),
             ),
         }
         Ok(())

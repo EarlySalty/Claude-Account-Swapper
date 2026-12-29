@@ -2060,7 +2060,7 @@ impl App {
             println!("Prognose: {}", describe_forecast(&config, &levels, burn));
         }
         for name in self.accounts_without_figures()? {
-            println!("{}", crate::t3_usage::no_figures_message(&name));
+            println!("{}", self.no_figures_message(&name));
         }
         let state = self.load_limit_state()?;
         match (state.active, state.sessions.is_empty()) {
