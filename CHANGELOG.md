@@ -1,5 +1,9 @@
 # Changelog
 
+## #19: Am Limit wartende Threads laufen alle sofort weiter
+
+Standen mehrere Threads gleichzeitig am Limit und war nur ein anderer Login frei, lief je Minute nur ein Thread weiter. Die übrigen blieben bis dahin unsichtbar geparkt, weder im Journal noch in `claude-account limit-compact`. Jetzt setzt ein Durchlauf alle fort. Sind mehrere Logins frei, werden die Threads auf sie verteilt. Wer keinen freien Account findet, steht immer als wartend mit Grund da.
+
 ## #18: Limit-Pause und Hooks gelten für jede Claude-Instanz in T3
 
 Bisher galt die Automatik nur für die erste Claude-Instanz. Threads einer zweiten Instanz mit eigenem `homePath` wurden weder kompaktiert noch fortgesetzt, und in ihrem Ordner lief gar kein Hook. Jetzt wird jede Claude-Instanz aus den T3-Einstellungen betreut und nach dem Account beurteilt, mit dem sie angemeldet ist. Ein Account am Limit hält keine Sitzungen eines anderen mehr an.

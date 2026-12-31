@@ -8,7 +8,7 @@
 //! veroeffentlicht. Zwei Instanzen mit demselben Login teilen ein Kontingent; ein Wechsel
 //! zwischen ihnen waere sinnlos und wird nie versucht.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
@@ -34,6 +34,7 @@ const MAX_ATTEMPTS: u32 = 3;
 const TRIED_MEMORY_SECONDS: u64 = 6 * 60 * 60;
 const KEEP_ENTRY_SECONDS: u64 = 24 * 60 * 60;
 const UNCONFIRMED_AFTER_SECONDS: u64 = 60;
+const LOAD_POINTS_PER_THREAD: f64 = 5.0;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,14 +140,15 @@ fn free(account: &ClaudeAccount, model: &str, threshold: f64) -> bool {
 ///    Thread auf ihr nicht schon einmal fortgesetzt wurde und wieder gescheitert ist.
 /// 2. Sonst die Instanz mit dem freiesten *anderen* Account. Instanzen, auf denen der Thread
 ///    schon gescheitert ist, und Instanzen mit demselben Login scheiden aus.
-/// 3. `taken` haelt die Logins, die in diesem Durchlauf schon einen Thread bekommen haben:
-///    ein Schub von Threads soll nicht einen Account auf einmal leerlaufen lassen.
+/// 3. `assigned` zaehlt je Login die Threads, die er in diesem Durchlauf schon bekommen hat.
+///    Jeder verschlechtert nur die Reihenfolge unter den freien Kandidaten, damit sich ein
+///    Schub verteilt; ausgeschlossen wird deshalb keiner.
 pub fn choose(
     thread: &LimitedThread,
     accounts: &[ClaudeAccount],
     tried: &BTreeMap<String, u64>,
     threshold: f64,
-    taken: &HashSet<String>,
+    assigned: &HashMap<String, u32>,
 ) -> Option<String> {
     let source = accounts
         .iter()
@@ -157,12 +159,7 @@ pub fn choose(
             (source.checked_at, thread.completed_at),
             (Some(checked), Some(failed)) if checked > failed
         );
-    if recovered
-        && !source
-            .identity
-            .as_ref()
-            .is_some_and(|id| taken.contains(id))
-    {
+    if recovered {
         return Some(source.instance_id.clone());
     }
     let source_identity = source.identity.as_ref()?;
@@ -175,14 +172,33 @@ pub fn choose(
             account
                 .identity
                 .as_ref()
-                .is_some_and(|identity| identity != source_identity && !taken.contains(identity))
+                .is_some_and(|identity| identity != source_identity)
         })
         .min_by(|left, right| {
-            left.used_percent_for(&thread.model)
-                .unwrap_or(f64::MAX)
-                .total_cmp(&right.used_percent_for(&thread.model).unwrap_or(f64::MAX))
+            load(left, &thread.model, assigned).total_cmp(&load(right, &thread.model, assigned))
         })
         .map(|account| account.instance_id.clone())
+}
+
+fn load(account: &ClaudeAccount, model: &str, assigned: &HashMap<String, u32>) -> f64 {
+    let threads = account
+        .identity
+        .as_ref()
+        .and_then(|identity| assigned.get(identity))
+        .copied()
+        .unwrap_or(0);
+    account.used_percent_for(model).unwrap_or(f64::MAX)
+        + f64::from(threads) * LOAD_POINTS_PER_THREAD
+}
+
+fn count_assignment(accounts: &[ClaudeAccount], target: &str, assigned: &mut HashMap<String, u32>) {
+    if let Some(identity) = accounts
+        .iter()
+        .find(|account| account.instance_id == target)
+        .and_then(|account| account.identity.clone())
+    {
+        *assigned.entry(identity).or_insert(0) += 1;
+    }
 }
 
 /// Kurz nach dem Scheitern zaehlt jeder Thread. Danach nur noch ein eigenstaendiger, solange
@@ -370,11 +386,11 @@ impl App {
         self.refresh_limits(&client, now, spoken)?;
         let mut rpc = client.connect()?;
         let accounts = rpc.claude_accounts()?;
-        let mut taken: HashSet<String> = HashSet::new();
+        let mut assigned: HashMap<String, u32> = HashMap::new();
         let mut waiting = BTreeMap::new();
         for thread in &threads {
             let key = format!("{SPOKEN_KEY}:{}", thread.id);
-            match self.failover_thread(&mut rpc, thread, &accounts, &limit, &mut taken, now) {
+            match self.failover_thread(&mut rpc, thread, &accounts, &limit, &mut assigned, now) {
                 Ok(outcome) => {
                     spoken.remove(&key);
                     if let Outcome::Waiting(reason) = outcome {
@@ -451,7 +467,7 @@ impl App {
         thread: &LimitedThread,
         accounts: &[ClaudeAccount],
         limit: &LimitCompact,
-        taken: &mut HashSet<String>,
+        assigned: &mut HashMap<String, u32>,
         now: u64,
     ) -> Result<Outcome> {
         if !accounts
@@ -471,26 +487,12 @@ impl App {
             Ok(entry) => entry,
             Err(hold) => return Ok(held(hold, thread, now)),
         };
-        let Some(target) = choose(thread, accounts, &entry.tried, limit.threshold, taken) else {
-            let next_pass = choose(
-                thread,
-                accounts,
-                &entry.tried,
-                limit.threshold,
-                &HashSet::new(),
-            );
-            if next_pass.is_some() {
-                return Ok(Outcome::Settled);
-            }
+        let Some(target) = choose(thread, accounts, &entry.tried, limit.threshold, assigned) else {
             return Ok(Outcome::Waiting(waiting_text(
                 thread,
                 "kein anderer Claude-Account mit freiem Kontingent",
             )));
         };
-        let identity = accounts
-            .iter()
-            .find(|account| account.instance_id == target)
-            .and_then(|account| account.identity.clone());
         entry.attempts += 1;
         entry.last_at = now;
         let saved = entry.clone();
@@ -515,9 +517,7 @@ impl App {
         self.update_failover(|state| {
             state.threads.insert(thread.id.clone(), done);
         })?;
-        if let Some(identity) = identity {
-            taken.insert(identity);
-        }
+        count_assignment(accounts, &target, assigned);
         let how = if target == thread.instance_id {
             "bleibt auf ihrer Instanz, deren Account wieder frei ist".to_owned()
         } else {
@@ -579,14 +579,17 @@ mod tests {
         thread: &LimitedThread,
         accounts: &[ClaudeAccount],
         tried: &[&str],
-        taken: &[&str],
+        assigned: &[(&str, u32)],
     ) -> Option<String> {
         choose(
             thread,
             accounts,
             &tried.iter().map(|id| ((*id).to_owned(), 0)).collect(),
             97.0,
-            &taken.iter().map(|id| (*id).to_owned()).collect(),
+            &assigned
+                .iter()
+                .map(|(id, count)| ((*id).to_owned(), *count))
+                .collect(),
         )
     }
 
@@ -644,19 +647,83 @@ mod tests {
     }
 
     #[test]
-    fn one_login_takes_one_thread_per_pass() {
+    fn assignments_order_the_free_logins_without_excluding_any() {
         let accounts = [
             account("a", "a@x|w", Some(100.0)),
             account("b", "b@x|w", Some(10.0)),
             account("c", "c@x|w", Some(50.0)),
         ];
         assert_eq!(
-            pick(&thread("a"), &accounts, &[], &["b@x|w"]).as_deref(),
+            pick(&thread("a"), &accounts, &[], &[("b@x|w", 9)]).as_deref(),
             Some("c")
         );
         assert_eq!(
-            pick(&thread("a"), &accounts, &[], &["b@x|w", "c@x|w"]),
-            None
+            pick(
+                &thread("a"),
+                &accounts,
+                &[],
+                &[("b@x|w", 20), ("c@x|w", 20)]
+            )
+            .as_deref(),
+            Some("b")
+        );
+    }
+
+    fn pass(accounts: &[ClaudeAccount], threads: usize) -> Vec<Option<String>> {
+        let mut assigned = HashMap::new();
+        (0..threads)
+            .map(|_| {
+                let target = choose(&thread("a"), accounts, &BTreeMap::new(), 97.0, &assigned);
+                if let Some(target) = &target {
+                    count_assignment(accounts, target, &mut assigned);
+                }
+                target
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_single_free_login_takes_every_stuck_thread_in_one_pass() {
+        let accounts = [
+            account("a", "a@x|w", Some(100.0)),
+            account("b", "b@x|w", Some(90.0)),
+        ];
+        assert_eq!(pass(&accounts, 10), vec![Some("b".to_owned()); 10]);
+    }
+
+    #[test]
+    fn several_free_logins_share_the_threads_of_one_pass() {
+        let accounts = [
+            account("a", "a@x|w", Some(100.0)),
+            account("b", "b@x|w", Some(10.0)),
+            account("c", "c@x|w", Some(12.0)),
+        ];
+        let targets: Vec<String> = pass(&accounts, 4).into_iter().flatten().collect();
+        assert_eq!(targets, ["b", "c", "b", "c"]);
+    }
+
+    #[test]
+    fn a_login_at_the_threshold_is_never_picked_however_loaded_the_others_are() {
+        let full = [
+            account("a", "a@x|w", Some(100.0)),
+            account("at", "at@x|w", Some(97.0)),
+            account("over", "over@x|w", Some(100.0)),
+        ];
+        assert_eq!(pick(&thread("a"), &full, &[], &[]), None);
+        let mut with_free = full.to_vec();
+        with_free.push(account("free", "free@x|w", Some(96.0)));
+        assert_eq!(
+            pick(&thread("a"), &with_free, &[], &[("free@x|w", 30)]).as_deref(),
+            Some("free")
+        );
+    }
+
+    #[test]
+    fn earlier_assignments_do_not_move_a_thread_off_its_recovered_account() {
+        let accounts = [recovered_source(), account("b", "b@x|w", Some(1.0))];
+        assert_eq!(
+            pick(&thread("a"), &accounts, &[], &[("a@x|w", 30)]).as_deref(),
+            Some("a")
         );
     }
 
@@ -761,11 +828,11 @@ mod tests {
             account("b", "b@x|w", Some(100.0)),
             account("c", "c@x|w", Some(80.0)),
         ];
-        let choice = choose(&thread("b"), &accounts, &tried, 97.0, &HashSet::new());
+        let choice = choose(&thread("b"), &accounts, &tried, 97.0, &HashMap::new());
         assert_eq!(choice.as_deref(), Some("c"));
         let without_c = [accounts[0].clone(), accounts[1].clone()];
         assert_eq!(
-            choose(&thread("b"), &without_c, &tried, 97.0, &HashSet::new()),
+            choose(&thread("b"), &without_c, &tried, 97.0, &HashMap::new()),
             None
         );
     }
@@ -892,7 +959,7 @@ mod tests {
             let Ok(next) = next else {
                 panic!("attempt must be possible: {next:?}");
             };
-            choose(&second, &accounts, &next.tried, 97.0, &HashSet::new())
+            choose(&second, &accounts, &next.tried, 97.0, &HashMap::new())
         };
         let before = measured("main", 1.0, "2026-12-29T19:59:00Z");
         assert_eq!(target("2026-12-29T19:59:30Z", before.clone()), None);
@@ -918,7 +985,7 @@ mod tests {
         let Ok(mut entry) = next_attempt(None, &first, &accounts(now), seconds(now)) else {
             panic!("first attempt must be possible");
         };
-        let chosen = choose(&first, &accounts(now), &entry.tried, 97.0, &HashSet::new());
+        let chosen = choose(&first, &accounts(now), &entry.tried, 97.0, &HashMap::new());
         assert_eq!(chosen.as_deref(), Some("main"));
         entry.done = true;
         entry.last_at = seconds(now);
@@ -929,7 +996,7 @@ mod tests {
         let Ok(next) = next_attempt(Some(&entry), &again, &accounts(now), seconds(now)) else {
             panic!("second attempt must be possible");
         };
-        let chosen = choose(&again, &accounts(now), &next.tried, 97.0, &HashSet::new());
+        let chosen = choose(&again, &accounts(now), &next.tried, 97.0, &HashMap::new());
         assert_eq!(chosen.as_deref(), Some("second"));
     }
 
