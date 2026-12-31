@@ -2,7 +2,7 @@
 
 ## #19: Am Limit wartende Threads laufen alle sofort weiter
 
-Standen mehrere Threads gleichzeitig am Limit und war nur ein anderer Login frei, lief je Minute nur ein Thread weiter. Die übrigen blieben bis dahin unsichtbar geparkt, weder im Journal noch in `claude-account limit-compact`. Jetzt setzt ein Durchlauf alle fort. Sind mehrere Logins frei, werden die Threads auf sie verteilt. Wer keinen freien Account findet, steht immer als wartend mit Grund da.
+Standen mehrere Threads gleichzeitig am Limit und war nur ein anderer Login frei, lief je Minute nur ein Thread weiter. Die übrigen blieben bis dahin unsichtbar geparkt, weder im Journal noch in `claude-account limit-compact`. Jetzt setzt ein Durchlauf alle fort, für die ein Account frei ist. Sind mehrere Logins frei, werden die Threads auf sie verteilt. Wer keinen freien Account findet, steht immer als wartend mit Grund da.
 
 ## #18: Limit-Pause und Hooks gelten für jede Claude-Instanz in T3
 
