@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -210,18 +210,40 @@ fn eur_from_label(driver: &str, label: &str) -> Option<u32> {
     }
 }
 
+fn eur_from_tier(tier: &str) -> Option<u32> {
+    if tier.contains("max_20x") {
+        Some(200)
+    } else if tier.contains("max_5x") {
+        Some(100)
+    } else {
+        None
+    }
+}
+
 fn eur_from_profile(subscription: &Value) -> Option<u32> {
     if subscription.get("active").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let reason = text(subscription, "/reason").unwrap_or_default();
-    if reason.contains("max_20x") {
-        Some(200)
-    } else if reason.contains("max_5x") {
-        Some(100)
-    } else {
-        (text(subscription, "/plan") == Some("pro")).then_some(20)
-    }
+    text(subscription, "/reason")
+        .and_then(eur_from_tier)
+        .or_else(|| (text(subscription, "/plan") == Some("pro")).then_some(20))
+}
+
+pub fn login_plan_tiers(files: &[PathBuf]) -> HashMap<String, u32> {
+    files
+        .iter()
+        .filter_map(|file| {
+            let login: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+            let email = text(&login, "/oauthAccount/emailAddress")?.to_ascii_lowercase();
+            let eur = text(&login, "/oauthAccount/organizationRateLimitTier")
+                .and_then(eur_from_tier)
+                .or_else(|| {
+                    (text(&login, "/oauthAccount/organizationType") == Some("claude_pro"))
+                        .then_some(20)
+                })?;
+            Some((email, eur))
+        })
+        .collect()
 }
 
 pub fn saved_plan_tiers(store: &Path) -> HashMap<String, u32> {
@@ -449,6 +471,35 @@ mod tests {
         .unwrap();
         let config = json!({"providers": [provider("c", "claudeAgent", "Other", json!([]))]});
         let accounts = parse_accounts(&config, &saved_plan_tiers(store.path())).unwrap();
+        assert_eq!(accounts[0].detected_eur, Some(200));
+    }
+
+    #[test]
+    fn an_unnamed_claude_plan_takes_the_size_of_its_own_login() {
+        let home = tempfile::tempdir().unwrap();
+        let file = |name: &str, login: Value| {
+            let path = home.path().join(name);
+            std::fs::write(&path, json!({"oauthAccount": login}).to_string()).unwrap();
+            path
+        };
+        let files = [
+            home.path().join("missing.json"),
+            file(
+                "max.json",
+                json!({"emailAddress": "Someone@example.test",
+                    "organizationRateLimitTier": "default_claude_max_20x"}),
+            ),
+            file(
+                "pro.json",
+                json!({"emailAddress": "pro@example.test", "organizationType": "claude_pro"}),
+            ),
+            file("none.json", json!({"emailAddress": "none@example.test"})),
+        ];
+        let tiers = login_plan_tiers(&files);
+        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers["pro@example.test"], 20);
+        let config = json!({"providers": [provider("c", "claudeAgent", "Other", json!([]))]});
+        let accounts = parse_accounts(&config, &tiers).unwrap();
         assert_eq!(accounts[0].detected_eur, Some(200));
     }
 

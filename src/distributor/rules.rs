@@ -93,8 +93,11 @@ pub fn parallel(
                 .iter()
                 .filter(|window| window.kind == WindowKind::Session)
                 .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))?;
-            let resets_at = session.resets_at?;
-            let hours = (resets_at - now).num_seconds() as f64 / 3600.0;
+            let hours = match session.resets_at {
+                Some(resets_at) => (resets_at - now).num_seconds() as f64 / 3600.0,
+                None if session.used_percent <= 0.0 => 0.0,
+                None => return None,
+            };
             let used = if hours <= 0.0 {
                 0.0
             } else {
@@ -340,6 +343,12 @@ pub fn reason(best: Option<Phase>) -> ReasonCode {
 }
 
 pub fn next_free(entries: &[Entry]) -> Option<DateTime<Utc>> {
+    let waits_for_an_agent = entries
+        .iter()
+        .any(|entry| entry.excluded() == Some(Excluded::Busy));
+    if waits_for_an_agent {
+        return None;
+    }
     entries
         .iter()
         .filter(|entry| entry.excluded() == Some(Excluded::Full))

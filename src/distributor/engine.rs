@@ -16,6 +16,7 @@ use super::pyramid::{self, HARNESS_INSTANCE, ModelNames, Pyramid};
 use super::rules::{self, Assessment, Entry, PoolInput, Settings};
 use super::sources::{self, Account, Pool, Sources};
 use super::store::Store;
+use crate::homes::Layout;
 
 const SAMPLE_DAYS: i64 = 14;
 const MAX_PENDING_SAMPLES: usize = 100_000;
@@ -30,6 +31,7 @@ pub struct Setup {
     pub quota_urls: Vec<String>,
     pub state_path: PathBuf,
     pub switcher_store: PathBuf,
+    pub user_home: PathBuf,
 }
 
 #[derive(Default)]
@@ -392,6 +394,30 @@ impl Inner {
         self.measured = measure::measure(&self.samples);
     }
 
+    fn check_plans(&mut self) {
+        let unknown: HashSet<String> = self
+            .accounts
+            .iter()
+            .filter(|account| {
+                let settings = self.settings_of(&account.instance_id);
+                self.approved(&account.instance_id)
+                    && settings.max_parallel.is_none()
+                    && rules::plan(&settings, account.detected_eur).eur.is_none()
+            })
+            .map(|account| account.instance_id.clone())
+            .collect();
+        self.problems.retain(|(code, id), _| {
+            *code != ProblemCode::PlanUnknown || id.as_ref().is_some_and(|id| unknown.contains(id))
+        });
+        for id in unknown {
+            self.set_problem(
+                ProblemCode::PlanUnknown,
+                Some(&id),
+                "plan size is unknown, the smallest start value applies",
+            );
+        }
+    }
+
     fn check_stale(&mut self, now: DateTime<Utc>) {
         let accounts = &self.accounts;
         self.problems.retain(|(code, id), _| {
@@ -532,12 +558,20 @@ impl Engine {
         self.read_t3(refreshed, now);
         let synced = self.sync_store(now);
         self.database("sync", &synced);
-        lock(&self.inner).check_stale(now);
+        {
+            let mut inner = lock(&self.inner);
+            inner.check_stale(now);
+            inner.check_plans();
+        }
         self.recheck_blocked_roles(now);
     }
 
     fn read_t3(&self, refreshed: Result<()>, now: DateTime<Utc>) {
-        let tiers = sources::saved_plan_tiers(&self.setup.switcher_store);
+        let mut tiers = sources::saved_plan_tiers(&self.setup.switcher_store);
+        match Layout::of(&self.setup.user_home).login_files() {
+            Ok(files) => tiers.extend(sources::login_plan_tiers(&files)),
+            Err(error) => eprintln!("plan sizes of the logins not read: {error:#}"),
+        }
         let config = self
             .sources
             .t3_config()

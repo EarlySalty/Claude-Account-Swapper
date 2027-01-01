@@ -93,6 +93,7 @@ pub enum ProblemCode {
     T3Unreachable,
     UsageSourceUnreachable,
     UsageStale,
+    PlanUnknown,
     DatabaseUnreachable,
     PyramidUnreadable,
     NoAccountFree,

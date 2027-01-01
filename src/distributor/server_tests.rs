@@ -113,6 +113,7 @@ fn setup(dir: &Path, quota_urls: Vec<String>) -> Setup {
         quota_urls,
         state_path: dir.join("settings.json"),
         switcher_store: dir.to_path_buf(),
+        user_home: dir.to_path_buf(),
     }
 }
 
@@ -656,6 +657,33 @@ fn every_role_keeps_its_own_no_account_free_until_accounts_are_free_again() {
     *config.lock().unwrap() = Some(providers(10.0));
     engine.poll();
     assert_eq!(blocked(&engine), Vec::<String>::new());
+}
+
+#[test]
+fn an_approved_account_with_an_unknown_plan_is_reported_until_the_plan_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings.json"), "{}").unwrap();
+    let (checked, reset) = times();
+    let sources = fake("a", checked, reset);
+    sources.config.lock().unwrap().as_mut().unwrap()["providers"][0]["auth"] = json!({
+        "status": "authenticated", "label": "Other", "email": "someone@example.test"});
+    let (engine, _) = engine(setup(dir.path(), Vec::new()), sources, UNREACHABLE);
+    engine.poll();
+    let unknown = "plan_unknown".to_owned();
+    assert!(codes(&get(&engine, "/v1/state").body).contains(&unknown));
+
+    std::fs::create_dir(dir.path().join(".claude")).unwrap();
+    std::fs::write(
+        dir.path().join(".claude.json"),
+        json!({"oauthAccount": {"emailAddress": "someone@example.test",
+            "organizationRateLimitTier": "default_claude_max_20x"}})
+        .to_string(),
+    )
+    .unwrap();
+    engine.poll();
+    let state = get(&engine, "/v1/state").body;
+    assert!(!codes(&state).contains(&unknown));
+    assert_eq!(state["accounts"][0]["parallel"]["allowed"], 12);
 }
 
 #[test]

@@ -111,6 +111,7 @@ pub fn run(switcher_store: &Path, socket: &Path, config: &Path) -> Result<()> {
             .as_deref()
             .map_or_else(|| directory.join("settings.json"), expand),
         switcher_store: switcher_store.to_path_buf(),
+        user_home: expand("~/"),
     };
     let (engine, queue) = Engine::new(setup, Box::new(LiveSources { client }), store);
     let engine = Arc::new(engine);

@@ -231,6 +231,26 @@ fn nothing_is_picked_when_no_account_is_free_and_the_next_reset_is_named() {
 }
 
 #[test]
+fn no_reset_is_named_while_an_account_only_waits_for_a_running_agent() {
+    let mut busy = entry("busy", 0, &[week(10.0, 50)]);
+    busy.running = busy.allowed;
+    let entries = [busy, entry("full", 1, &[week(99.0, 7)])];
+    assert!(order(&entries).is_empty());
+    assert_eq!(next_free(&entries), None);
+}
+
+#[test]
+fn an_unused_five_hour_window_without_a_reset_counts_as_a_fresh_one() {
+    let mut window = five_hour(0.0, 5);
+    window.resets_at = None;
+    let allowed = |window: &Window| parallel(&soft(), Some(200), &[window], Some(4.0), now());
+    assert_eq!(allowed(&window).source, ParallelSource::Measured);
+    assert_eq!(allowed(&window).allowed, 5);
+    window.used_percent = 10.0;
+    assert_eq!(allowed(&window).source, ParallelSource::Start);
+}
+
+#[test]
 fn only_approved_accounts_are_used_and_subscriptions_are_approved_by_default() {
     let mut off = entry("off", 0, &[week(10.0, 100)]);
     off.approved = false;

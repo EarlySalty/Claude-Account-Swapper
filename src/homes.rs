@@ -154,6 +154,21 @@ impl Layout {
         }
         Ok(homes)
     }
+
+    pub(crate) fn login_files(&self) -> Result<Vec<PathBuf>> {
+        let separate = self.homes()?.separate;
+        Ok([
+            self.main.with_extension("json"),
+            self.main.join(".claude.json"),
+        ]
+        .into_iter()
+        .chain(
+            separate
+                .into_iter()
+                .map(|home| home.dir.join(".claude.json")),
+        )
+        .collect())
+    }
 }
 
 pub(crate) fn home_key(dir: &Path) -> String {
